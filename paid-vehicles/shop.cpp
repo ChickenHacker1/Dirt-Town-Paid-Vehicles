@@ -1,0 +1,461 @@
+#define NOMINMAX
+#include <windows.h>
+#include "modloader.h"
+#include "shop.hpp"
+#include "station.hpp"
+#include "ownership.hpp"
+#include "../framework/session_log.hpp"
+#include "imgui.h"
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+
+const Catalog& refresh_price_catalog();
+
+namespace {
+using framework::LogLevel;
+constexpr char mod_id[] = "paid_vehicles";
+constexpr ImU32 ink = IM_COL32(43, 38, 28, 255);
+constexpr ImU32 muted = IM_COL32(101, 89, 67, 255);
+constexpr ImU32 sheet = IM_COL32(244, 242, 237, 255);
+constexpr ImU32 rule = IM_COL32(190, 183, 167, 255);
+constexpr ImU32 teal = IM_COL32(17, 155, 136, 255);
+
+struct Rect {
+    ImVec2 min;
+    ImVec2 max;
+    bool hovered(ImVec2 mouse) const {
+        return mouse.x >= min.x && mouse.x < max.x && mouse.y >= min.y && mouse.y < max.y;
+    }
+};
+
+struct Category {
+    const char* key;
+    const char* label;
+};
+
+constexpr Category categories[] = {
+    {"", "All"}, {"hauler", "Haulers"}, {"dozer", "Dozers"}, {"excavator", "Excavators"},
+    {"roller", "Rollers"}, {"loader", "Loaders"}, {"carrier", "Carriers"}, {"vehicle", "Other"}
+};
+
+struct ShopSection {
+    EquipmentKind kind;
+    const char* tab;
+    const char* heading;
+    const char* buy;
+};
+
+constexpr ShopSection sections[] = {
+    {EquipmentKind::vehicle, "VEHICLES", "THE SHOP  /  VEHICLES", "Buy one vehicle"},
+    {EquipmentKind::trailer, "TRAILERS", "THE SHOP  /  TRAILERS", "Buy one trailer"},
+    {EquipmentKind::attachment, "ATTACHMENTS", "THE SHOP  /  ATTACHMENTS", "Buy one attachment"},
+};
+
+struct ShopFrame {
+    uintptr_t ui, site, board;
+    ImVec2 first_tab, last_tab;
+    char last_tab_label[96];
+    Rect paper;
+    ImVec2 footer;
+    unsigned tabs;
+    bool has_paper, has_footer, has_attachments_tab;
+};
+
+using NativeText = void (*)(void*, int, uint64_t, const char*, float, ImU32);
+using NativeRect = void (*)(void*, const ImVec2*, const ImVec2*, ImU32, float, int);
+using NativeGradient = void (*)(void*, const ImVec2*, const ImVec2*, ImU32, ImU32, ImU32, ImU32);
+using NativeButton = bool (*)(const char*, uint64_t, uint8_t*, int);
+using NativeThumbnail = void (*)(uintptr_t, ImDrawList*, const char*, uint64_t, uint64_t, float, int);
+using NativeCardCategory = uint8_t (*)(const char*, size_t);
+using NativeCompare = int (*)(const char*, const char*, size_t);
+using NativeTranslate = const char* (*)(const char*);
+
+const MLApi* loader;
+ReadStationCatalog read_station;
+size_t stock_rows;
+NativeThumbnail thumbnail;
+void* original_text;
+void* original_footer;
+void* original_paper;
+void* original_tab;
+void* original_card_category;
+void* original_offer_match;
+void* original_translate_tab;
+std::atomic<bool> ready{false};
+ShopFrame frame{};
+uintptr_t last_site;
+EquipmentKind active;
+EquipmentKind displayed;
+size_t active_category;
+float scroll;
+std::string selected;
+bool confirming_purchase;
+const char* purchase_message;
+std::vector<EquipmentOffer> offers;
+
+ImVec2 unpack(uint64_t packed) {
+    ImVec2 point;
+    std::memcpy(&point, &packed, sizeof(point));
+    return point;
+}
+
+uint64_t pack(ImVec2 point) {
+    uint64_t packed;
+    std::memcpy(&packed, &point, sizeof(point));
+    return packed;
+}
+
+void tab_text(void* draw, int font, uint64_t position, const char* text, float wrap, ImU32 color) {
+    if (frame.board) {
+        if (!frame.tabs) frame.first_tab = unpack(position);
+        frame.last_tab = unpack(position);
+        strncpy_s(frame.last_tab_label, text, _TRUNCATE);
+        ++frame.tabs;
+    }
+    reinterpret_cast<NativeText>(original_text)(draw, font, position, text, wrap, color);
+}
+
+void footer_rect(void* draw, const ImVec2* a, const ImVec2* b, ImU32 color, float rounding, int flags) {
+    if (frame.board) {
+        frame.has_footer = true;
+        frame.footer = {b->x, a->y};
+    }
+    reinterpret_cast<NativeRect>(original_footer)(draw, a, b, color, rounding, flags);
+}
+
+void paper_rect(void* draw, const ImVec2* a, const ImVec2* b, ImU32 ul, ImU32 ur, ImU32 br, ImU32 bl) {
+    if (frame.board) {
+        frame.has_paper = true;
+        frame.paper = {*a, *b};
+    }
+    reinterpret_cast<NativeGradient>(original_paper)(draw, a, b, ul, ur, br, bl);
+}
+
+bool native_tab(const char* id, uint64_t size, uint8_t* hovered, int flags) {
+    bool pressed = reinterpret_cast<NativeButton>(original_tab)(id, size, hovered, flags);
+    if (frame.board && pressed) {
+        active = EquipmentKind::none;
+        displayed = EquipmentKind::none;
+    }
+    return pressed;
+}
+
+const char* translate_tab(const char* text) {
+    if (frame.board && std::strcmp(text, "ATTACHMENTS") == 0) frame.has_attachments_tab = true;
+    return reinterpret_cast<NativeTranslate>(original_translate_tab)(text);
+}
+
+bool native_shop_open() {
+    return frame.board && *reinterpret_cast<const uint8_t*>(frame.board + 0x80);
+}
+
+EquipmentKind current_section() {
+    if (!native_shop_open()) return EquipmentKind::none;
+    if (active == EquipmentKind::vehicle) return active;
+    if (!ownership_active(frame.site)) return EquipmentKind::none;
+    if (active != EquipmentKind::none) return active;
+    const auto native_category = *reinterpret_cast<const uint8_t*>(frame.board + 0x81);
+    return native_category == 0 ? EquipmentKind::attachment : EquipmentKind::none;
+}
+
+bool uses_paid_shop(const char* item, size_t length) {
+    return native_shop_open() && ownership_active(frame.site) &&
+           station_equipment_kind(std::string_view(item, length)) != EquipmentKind::none;
+}
+
+uint8_t native_card_category(const char* item, size_t length) {
+    // The Shop still needs its native offer list to decide which tabs to draw.
+    // This call is only used to match an offer to the card grid's active tab.
+    if (current_section() != EquipmentKind::none || uses_paid_shop(item, length)) return 0xff;
+    return reinterpret_cast<NativeCardCategory>(original_card_category)(item, length);
+}
+
+int native_offer_match(const char* offer, const char* selection, size_t length) {
+    // Skip the native purchase details while our own quote panel is visible.
+    if (current_section() != EquipmentKind::none || uses_paid_shop(offer, length)) return 1;
+    return reinterpret_cast<NativeCompare>(original_offer_match)(offer, selection, length);
+}
+
+std::string money(int value) {
+    auto digits = std::to_string(value);
+    for (int pos = static_cast<int>(digits.size()) - 3; pos > 0; pos -= 3)
+        digits.insert(pos, ",");
+    return "$" + digits;
+}
+
+float width(ImFont* font, float px, const char* text) {
+    return font->CalcTextSizeA(px, 100000, 0, text).x;
+}
+
+void select_offer(std::string_view id) {
+    selected = id;
+    confirming_purchase = false;
+    purchase_message = nullptr;
+}
+
+void draw_left(const ShopSection& section, ImDrawList& dl, ImFont* body, ImFont* bold, float s, float right,
+               ImVec2 mouse, bool click) {
+    auto a = frame.paper.min;
+    auto b = frame.paper.max;
+    b.x = right;
+    if (b.x <= a.x + 50 * s || b.y <= a.y) return;
+    dl.AddRectFilled(a, b, IM_COL32(243, 239, 226, 255));
+    dl.AddRect(a, b, rule);
+    dl.PushClipRect(a, b, true);
+    a.x += 16 * s;
+    a.y += 14 * s;
+    dl.AddText(bold, 10 * s, a, muted, section.heading);
+    a.y += 15 * s;
+    dl.AddLine(a, {b.x - 16 * s, a.y}, rule, s);
+    a.y += 16 * s;
+    auto item = std::find_if(offers.begin(), offers.end(),
+        [&](const EquipmentOffer& offer) { return offer.kind == section.kind && offer.id == selected; });
+    if (item == offers.end()) {
+        dl.AddText(body, 13 * s, a, ink, "Select an item to view its quote.", nullptr, b.x - a.x - 16 * s);
+    } else {
+        dl.AddText(bold, 17 * s, a, ink, item->name.c_str(), nullptr, b.x - a.x - 16 * s);
+        a.y += 41 * s;
+        const auto quote = "Quoted price   " + money(item->price);
+        dl.AddText(body, 14 * s, a, ink, quote.c_str());
+        a.y += 24 * s;
+        if (!ownership_active(frame.site)) {
+            dl.AddText(body, 12 * s, a, muted, "Purchase preview. Ownership requires an enabled single-player site.",
+                       nullptr, b.x - a.x - 16 * s);
+        } else if (owns_vehicle(frame.site, item->id)) {
+            dl.AddText(body, 13 * s, a, ink, "Owned. Ready to dispatch.");
+        } else {
+            const auto funds = vehicle_balance(frame.site);
+            const bool affordable = funds && *funds >= item->price;
+            const auto label = confirming_purchase ? "Confirm purchase" : section.buy;
+            const Rect button{a, {std::min(b.x - 16 * s, a.x + 172 * s), a.y + 27 * s}};
+            const bool over = button.hovered(mouse);
+            dl.AddRectFilled(button.min, button.max, !affordable ? rule : over ? teal : IM_COL32(224, 237, 229, 255), 2 * s);
+            dl.AddRect(button.min, button.max, muted, 2 * s);
+            dl.AddText(bold, 12 * s, {a.x + 8 * s, a.y + 6 * s}, ink, label);
+            if (affordable && over && click) {
+                if (!confirming_purchase) {
+                    confirming_purchase = true;
+                } else {
+                    switch (buy_vehicle(frame.site, item->id, item->price)) {
+                    case PurchaseResult::bought:
+                        loader->Toast("Purchase complete. Ready to dispatch.");
+                        break;
+                    case PurchaseResult::owned: break;
+                    case PurchaseResult::insufficient_funds: purchase_message = "Insufficient funds."; break;
+                    case PurchaseResult::unavailable: purchase_message = "Purchase unavailable."; break;
+                    }
+                    confirming_purchase = false;
+                }
+            }
+            a.y += 33 * s;
+            const auto text = purchase_message ? purchase_message : !affordable ? "Insufficient funds." :
+                confirming_purchase ? "One unit for this save, available to dispatch after purchase." : nullptr;
+            if (text) dl.AddText(body, 12 * s, a, muted, text, nullptr, b.x - a.x - 16 * s);
+        }
+    }
+    dl.PopClipRect();
+}
+
+void draw_offers(EquipmentKind kind, ImDrawList& dl, ImFont* bold, float s, Rect area, ImVec2 mouse, bool click) {
+    std::vector<const EquipmentOffer*> shown;
+    for (const auto& offer : offers)
+        if (offer.kind == kind && (active_category == 0 || offer.category == categories[active_category].key))
+            shown.push_back(&offer);
+
+    dl.PushClipRect(area.min, area.max, true);
+    if (shown.empty()) {
+        dl.AddText(bold, 13 * s, area.min, muted, "No items available.");
+        dl.PopClipRect();
+        return;
+    }
+
+    const float gap = 12 * s;
+    const float region_width = area.max.x - area.min.x;
+    const int cols = std::clamp(static_cast<int>((region_width + gap) / (160 * s)), 1, 4);
+    const float card_width = (region_width - (cols - 1) * gap) / cols;
+    const float image_height = std::min(card_width * .53f, 126 * s);
+    const float card_height = image_height + 30 * s;
+    const int rows = (static_cast<int>(shown.size()) + cols - 1) / cols;
+    const float max_scroll = std::max(0.0f, rows * (card_height + gap) - gap - (area.max.y - area.min.y));
+    if (area.hovered(mouse)) scroll -= ImGui::GetIO().MouseWheel * 74 * s;
+    scroll = std::clamp(scroll, 0.0f, max_scroll);
+    for (size_t i = 0; i < shown.size(); ++i) {
+        const auto& offer = *shown[i];
+        ImVec2 a{area.min.x + (i % cols) * (card_width + gap),
+                 area.min.y + (i / cols) * (card_height + gap) - scroll};
+        ImVec2 b{a.x + card_width, a.y + card_height};
+        if (b.y <= area.min.y || a.y >= area.max.y) continue;
+        const bool hovered = area.hovered(mouse) && Rect{a, b}.hovered(mouse);
+        if (hovered && click && selected != offer.id) select_offer(offer.id);
+        dl.AddRectFilled({a.x, a.y + 2 * s}, {b.x, b.y + 2 * s}, rule, 4 * s);
+        dl.AddRectFilled(a, b, hovered || selected == offer.id ? IM_COL32(222, 242, 235, 255) : IM_COL32_WHITE, 4 * s);
+        const ImVec2 image_end{b.x, a.y + image_height};
+        thumbnail(frame.ui, &dl, offer.id.c_str(), pack(a), pack(image_end), 4 * s, 0x30);
+        auto price = owns_vehicle(frame.site, offer.id) ? "Owned" : money(offer.price);
+        const float badge = width(bold, 12 * s, price.c_str()) + 12 * s;
+        dl.AddRectFilled({b.x - badge - 5 * s, a.y + 5 * s}, {b.x - 5 * s, a.y + 24 * s},
+                         IM_COL32(244, 229, 182, 255), 2 * s);
+        dl.AddText(bold, 12 * s, {b.x - badge + s, a.y + 8 * s}, ink, price.c_str());
+        dl.PushClipRect({a.x, a.y + image_height}, b, true);
+        dl.AddText(bold, 13 * s, {a.x + 7 * s, a.y + image_height + 6 * s}, ink, offer.name.c_str());
+        dl.PopClipRect();
+    }
+    dl.PopClipRect();
+    if (max_scroll > 0) {
+        float height = area.max.y - area.min.y;
+        float thumb = height * height / (height + max_scroll);
+        float y = area.min.y + (height - thumb) * (scroll / max_scroll);
+        dl.AddRectFilled({area.max.x + 4 * s, y}, {area.max.x + 7 * s, y + thumb}, rule, 2 * s);
+    }
+}
+
+void render_shop() {
+    MLImGui gui{};
+    if (!loader->ImGui(&gui) || !gui.context || !gui.alloc || !gui.free ||
+        !gui.font_regular || !gui.font_bold) return;
+    ImGui::SetAllocatorFunctions(gui.alloc, gui.free, gui.user);
+    ImGui::SetCurrentContext(static_cast<ImGuiContext*>(gui.context));
+    auto& dl = *ImGui::GetForegroundDrawList();
+    auto* bold = static_cast<ImFont*>(gui.font_bold);
+    auto* body = static_cast<ImFont*>(gui.font_regular);
+    const float s = std::clamp(ImGui::GetIO().DisplaySize.y / 1080.0f, 0.6f, 4.0f);
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool click = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+    const float px = 12.5f * s;
+    const ImVec2 first_extra{frame.last_tab.x + width(bold, px, frame.last_tab_label) + 23 * s, frame.last_tab.y};
+    const bool paid = ownership_active(frame.site);
+    struct ExtraTab {
+        const ShopSection* section;
+        ImVec2 position;
+        float width;
+        bool hovered;
+    };
+    ExtraTab extra_tabs[std::size(sections)]{};
+    size_t tab_count = 0;
+    auto tab = first_extra;
+    for (const auto& section : sections) {
+        if (section.kind != EquipmentKind::vehicle &&
+            (!paid || (section.kind == EquipmentKind::attachment && frame.has_attachments_tab))) continue;
+        const float label_width = width(bold, px, section.tab);
+        const Rect button{{tab.x - 5 * s, tab.y - 3 * s},
+                          {tab.x + label_width + 5 * s, tab.y + 16 * s}};
+        if (button.max.x >= frame.footer.x - 10 * s) {
+            if (active == section.kind) active = EquipmentKind::none;
+            break;
+        }
+        const bool hovered = button.hovered(mouse);
+        if (click && hovered) active = section.kind;
+        extra_tabs[tab_count++] = {&section, tab, label_width, hovered};
+        tab.x += label_width + 23 * s;
+    }
+    const auto kind = current_section();
+    for (size_t i = 0; i < tab_count; ++i) {
+        const auto& extra = extra_tabs[i];
+        const auto [x, y] = extra.position;
+        const bool chosen = kind == extra.section->kind;
+        dl.AddText(bold, px, extra.position, chosen || extra.hovered ? ink : muted, extra.section->tab);
+        if (chosen) dl.AddRectFilled({x, y + 14 * s}, {x + extra.width, y + 17 * s}, teal);
+    }
+    if (kind == EquipmentKind::none) {
+        displayed = EquipmentKind::none;
+        return;
+    }
+    if (displayed != kind) {
+        StationCatalog catalog{};
+        read_station(&catalog);
+        offers = shop_offers(catalog, stock_rows, refresh_price_catalog());
+        displayed = kind;
+        active_category = 0;
+        select_offer({});
+        scroll = 0;
+    }
+    const float left = frame.first_tab.x;
+    const float right = frame.footer.x - 22 * s;
+    const float bottom = frame.footer.y - 15 * s;
+    float y = first_extra.y + 22 * s;
+    if (right <= left + 60 * s || bottom <= y + 55 * s) return;
+    dl.AddRectFilled({left - 6 * s, y - 3 * s}, {right + 8 * s, bottom + 3 * s}, sheet);
+    // Cover the native active-category underline, leaving its control clickable.
+    if (active != EquipmentKind::none)
+        dl.AddRectFilled({left - 3 * s, first_extra.y + 14 * s},
+                         {first_extra.x - 5 * s, first_extra.y + 17 * s}, sheet);
+
+    float x = left;
+    for (size_t i = 0; kind == EquipmentKind::vehicle && i < std::size(categories); ++i) {
+        const auto& category = categories[i];
+        if (i && std::none_of(offers.begin(), offers.end(),
+                [&](const EquipmentOffer& offer) { return offer.kind == kind && offer.category == category.key; })) continue;
+        const float w = width(bold, 12 * s, category.label) + 18 * s;
+        if (x + w > right && x > left) {
+            x = left;
+            y += 25 * s;
+        }
+        Rect area{{x, y}, {x + w, y + 22 * s}};
+        bool hover = area.hovered(mouse);
+        if (hover && click) {
+            active_category = i;
+            select_offer({});
+            scroll = 0;
+        }
+        if (i == active_category || hover)
+            dl.AddRectFilled(area.min, area.max, i == active_category ? IM_COL32(224, 237, 229, 255) :
+                             IM_COL32(234, 231, 222, 255), 2 * s);
+        dl.AddText(bold, 12 * s, {x + 9 * s, y + 4 * s}, i == active_category ? ink : muted, category.label);
+        x += w + 4 * s;
+    }
+    if (kind == EquipmentKind::vehicle) y += 28 * s;
+    dl.AddLine({left, y}, {right, y}, rule, s);
+    if (y + 9 * s < bottom)
+        draw_offers(kind, dl, bold, s, {{left, y + 9 * s}, {right, bottom}}, mouse, click);
+    if (frame.has_paper) {
+        const auto section = std::find_if(std::begin(sections), std::end(sections),
+            [kind](const ShopSection& section) { return section.kind == kind; });
+        draw_left(*section, dl, body, bold, s, left - 24 * s, mouse, click);
+    }
+}
+}  // namespace
+
+bool initialize_vehicle_shop(const MLApi& api, ReadStationCatalog read_catalog, size_t stock_count) {
+    loader = &api;
+    read_station = read_catalog;
+    stock_rows = stock_count;
+    constexpr unsigned char image_prologue[]{0x55, 0x57, 0x56, 0x53, 0x48, 0x81, 0xec, 0x18, 0x01, 0x00, 0x00};
+    constexpr uint32_t image_rva = 0x1271610;
+    if (std::memcmp(api.game + image_rva, image_prologue, sizeof image_prologue) != 0) {
+        framework::log(LogLevel::error, "shop", "Thumbnail entry point changed");
+        return false;
+    }
+    thumbnail = reinterpret_cast<NativeThumbnail>(api.game + image_rva);
+    ready = api.HookCall(mod_id, 0x1280A6C, 0x1267E70, reinterpret_cast<void*>(&tab_text), &original_text) &&
+            api.HookCall(mod_id, 0x127DF95, 0x17B4720, reinterpret_cast<void*>(&footer_rect), &original_footer) &&
+            api.HookCall(mod_id, 0x127F406, 0x17B4890, reinterpret_cast<void*>(&paper_rect), &original_paper) &&
+            api.HookCall(mod_id, 0x1280927, 0x12CBD70, reinterpret_cast<void*>(&translate_tab), &original_translate_tab) &&
+            api.HookCall(mod_id, 0x12809DA, 0x128D3F0, reinterpret_cast<void*>(&native_tab), &original_tab) &&
+            api.HookCall(mod_id, 0x12801ED, 0x126BB60, reinterpret_cast<void*>(&native_card_category), &original_card_category) &&
+            api.HookCall(mod_id, 0x127D98C, 0x18E1178, reinterpret_cast<void*>(&native_offer_match), &original_offer_match);
+    if (ready) framework::log(LogLevel::info, "shop", "Shop hooks installed (%zu stock catalog rows)", stock_rows);
+    else framework::log(LogLevel::error, "shop", "Shop unavailable: a required hook was rejected");
+    return ready;
+}
+
+void begin_vehicle_shop(uintptr_t ui, uintptr_t site, uintptr_t board) {
+    if (!ready) return;
+    frame = {ui, site, board};
+    if (site != last_site) active = displayed = EquipmentKind::none;
+    last_site = site;
+}
+
+void end_vehicle_shop() {
+    if (native_shop_open() && frame.tabs && frame.has_footer) {
+        try {
+            render_shop();
+        } catch (const std::exception& e) {
+            active = displayed = EquipmentKind::none;
+            framework::log(LogLevel::error, "shop", "Unable to draw the Shop: %s", e.what());
+        }
+    } else if (!native_shop_open()) {
+        active = displayed = EquipmentKind::none;
+    }
+    frame = {};
+}

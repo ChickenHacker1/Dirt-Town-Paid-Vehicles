@@ -1,0 +1,633 @@
+#include "catalog.hpp"
+#include "vendor/toml.hpp"
+#include <algorithm>
+#include <cmath>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+
+namespace fs = std::filesystem;
+
+static toml::table read(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot open " + path.u8string());
+    return toml::parse(input, path.u8string());
+}
+
+static toml::table read_optional(const fs::path& path, std::vector<std::string>& warnings) {
+    try {
+        if (!path.empty() && fs::is_regular_file(path)) return read(path);
+    } catch (const std::exception& e) {
+        warnings.push_back(path.u8string() + ": " + e.what());
+    }
+    return {};
+}
+
+static toml::node_view<const toml::node> blade_face(const toml::table& item) {
+    if (auto bodies = item["body"].as_array()) {
+        for (auto& body : *bodies) {
+            auto face = toml::node_view{body}["cut"]["face"];
+            if (face.is_table()) return face;
+        }
+    }
+    return {};
+}
+
+static std::string category(const toml::table& item) {
+    if (item.contains("hooks")) return item.contains("bucket") ? "bucket" : "attachment";
+    if (item.contains("container")) return "hauler";
+    if (item.contains("bracket")) return "loader";
+    if (item.contains("deck")) return "carrier";
+    bool has_boom = false, has_stick = false, has_bucket = false, has_blade = false;
+    if (auto bodies = item["body"].as_array()) {
+        for (auto& body : *bodies) {
+            auto b = toml::node_view{body};
+            const auto name = b["name"].value_or(std::string_view{});
+            has_boom |= name == "boom";
+            has_stick |= name == "stick";
+            has_bucket |= name == "bucket";
+            has_blade |= name == "blade" && b["cut"].is_table();
+        }
+    }
+    if (has_boom && has_stick) return "excavator";
+    if (has_bucket) return "loader";
+    if (item.contains("track_pair") && (has_blade || blade_face(item))) return "dozer";
+    return "vehicle";
+}
+
+static std::string vehicle_category(std::string category, std::string name) {
+    if (category != "vehicle") return category;
+    for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (name.find("excavator") != name.npos) return "excavator";
+    if (name.find("roller") != name.npos || name.find("compactor") != name.npos) return "roller";
+    return category;
+}
+
+// Estimate cargo space using the bed's cross-section and the declared
+// crown above its rails. Treat the heap as triangular and omit sloped ends.
+static double bed_size(const toml::table& item) {
+    const auto containers = item["container"].as_array();
+    const auto bodies = item["body"].as_array();
+    if (!containers || containers->size() != 1 || !bodies) return 0;
+    auto bed = (*containers)[0].as_table();
+    if (!bed) return 0;
+    const auto bed_id = (*bed)["body"].value<std::string>();
+    if (!bed_id) return 0;
+    for (auto& body : *bodies) {
+        auto b = toml::node_view{body};
+        if (b["name"].value<std::string>() != bed_id) continue;
+        auto shapes = b["shape"].as_array();
+        if (!shapes) return 0;
+        for (auto& shape : *shapes) {
+            auto h = toml::node_view{shape}["hopper"];
+            if (!h) continue;
+            const double missing = std::numeric_limits<double>::quiet_NaN();
+        double floor = h["floor_half_width"].value_or(missing);
+        double rail = h["rail_half_width"].value_or(missing);
+        double floor_y = h["floor_y"].value_or(missing);
+        double depth = h["rail_y"].value_or(missing) - floor_y;
+            double length = std::abs(h["lip_z"].value_or(missing) - h["front_z"].value_or(missing));
+        if (floor > 0 && rail > 0 && depth > 0 && length > 0) {
+            double slope_height = h["knee_y"].value_or(floor_y + depth) - floor_y;
+            slope_height = std::isfinite(slope_height) ? std::clamp(slope_height, 0.0, depth) : depth;
+            double crown = (*bed)["crown"].value_or(0.0);
+            crown = std::isfinite(crown) && crown > 0 ? crown : 0;
+            return ((floor + rail) * slope_height + 2 * rail * (depth - slope_height) +
+                    rail * crown) * length;
+        }
+        }
+    }
+    return 0;
+}
+
+static double positive_number(toml::node_view<const toml::node> field) {
+    const double number = field.value_or(0.0);
+    return std::isfinite(number) && number > 0 ? number : 0;
+}
+
+static constexpr double crawler_power = 150000;
+static constexpr double loader_power = 194000;
+static constexpr double hauler_power = 170000;
+static constexpr double excavator_power = 299000;
+static constexpr double pickup_torque = 650;
+static constexpr double loader_bucket_envelope = 2 * 1.3599 * 1.457 * 0.88;
+static constexpr double excavator_bucket_envelope = 1.397 * (1.7176 - 0.0226) * (1.0675 + 0.2486);
+static constexpr double large_loader_bucket_volume = 2 * 1.5111 * (1.3633 + 0.1389) * 0.88;
+static constexpr double crawler_blade_width = 4.08;
+static constexpr double articulated_hauler_volume = ((0.70 + 1.30) * (1.28 - 0.65) +
+    2 * 1.30 * (1.56 - 1.28) + 1.30 * 1.02) * (7.55 - 2.77);
+
+static double engine_multiplier(const toml::table& item, std::string_view category) {
+    // The dozer formula already has a separate engine contribution.
+    if (category == "dozer") return 1;
+
+    const auto road = item["road_drive"][0];
+    if (road) {
+        // Road drives declare peak torque in lieu of engine power.
+        const double torque = road["engine_torque"] ? positive_number(road["engine_torque"]) : 800;
+        return torque > 0 ? 0.88 + 0.12 * std::sqrt(torque / pickup_torque) : 1;
+    }
+    const double power = positive_number(item["engine"][0]["power"]);
+    if (power <= 0) return 1;
+
+    double reference = crawler_power;
+    if (category == "loader") reference = loader_power;
+    if (category == "hauler") reference = hauler_power;
+    if (category == "excavator") reference = excavator_power;
+    return 0.88 + 0.12 * std::sqrt(power / reference);
+}
+
+static int gear_count(toml::node_view<const toml::node> ratios, bool reverse = false) {
+    if (!ratios) return 1;  // Native mechanical drives default to one ratio.
+    const auto values = ratios.as_array();
+    if (!values) return 0;
+    int count = 0;
+    for (const auto& value : *values) {
+        const auto ratio = value.value<double>();
+        if (ratio && std::isfinite(*ratio) && (reverse ? *ratio < 0 : *ratio > 0)) ++count;
+    }
+    return count;
+}
+
+static int hydrostatic_ranges(const toml::table& item) {
+    const auto share = item["hydrostatic_drive"][0]["range"]["share"];
+    if (!share) return 1;
+    if (positive_number(share) > 0) return 1;
+    const auto signal = share.value<std::string_view>();
+    const auto controls = item["control"].as_array();
+    if (!signal || !controls) return 0;
+    for (auto& control : *controls) {
+        const auto row = toml::node_view{control};
+        if (row["kind"].value_or(std::string_view{}) != "select") continue;
+        const auto name = row["name"].value_or(std::string{});
+        if (name.empty() || *signal != name + ".value") continue;
+        return gear_count(row["positions"]);
+    }
+    return 0;
+}
+
+static double transmission_multiplier(const toml::table& item, std::string_view category) {
+    if (item["hydrostatic_drive"][0]) {
+        const int ranges = hydrostatic_ranges(item);
+        // The stock excavator uses two ranges. The crawler uses three.
+        const int baseline = category == "excavator" ? 2 : 3;
+        return ranges > 0 ? 1 + 0.015 * (ranges - baseline) : 1;
+    }
+
+    const auto road = item["road_drive"][0];
+    const auto drive = road ? road : item["wheel_drive"][0];
+    if (!drive) return 1;
+    const int forward = gear_count(drive["gear_ratios"]);
+    const int baseline = road ? 3 : 4;
+    double multiplier = forward > 0 ? 1 + 0.02 * (forward - baseline) : 1;
+    // The road drive only uses the first reverse ratio.
+    if (!road) {
+        const int reverse = gear_count(drive["reverse_ratios"], true);
+        if (reverse > 0) multiplier += 0.01 * (reverse - 1);
+    }
+    return multiplier;
+}
+
+static double body_mass(const toml::table& item) {
+    const auto bodies = item["body"].as_array();
+    if (!bodies) return 0;
+    double total = 0;
+    for (const auto& body : *bodies) {
+        double mass = positive_number(toml::node_view{body}["mass"]);
+        if (mass == 0) return 0;
+        total += mass;
+    }
+    return total;
+}
+
+static double dozer_price_multiplier(const toml::table& item) {
+    // Reference measurements from the official crawler dozer example.
+    constexpr double reference_area = crawler_blade_width * 1.263;
+    constexpr double reference_mass = 19170;
+    constexpr double reference_rimpull = 390000;
+
+    const auto blade = blade_face(item);
+    const double area = positive_number(blade["width"]) * positive_number(blade["height"]);
+    const double mass = body_mass(item);
+    const double power = positive_number(item["engine"][0]["power"]);
+    const double rimpull = positive_number(item["hydrostatic_drive"][0]["rimpull"]);
+
+    const double area_ratio = area > 0 && std::isfinite(area) ? area / reference_area : 1;
+    const double mass_ratio = mass > 0 && std::isfinite(mass) ? mass / reference_mass : 1;
+    const double power_ratio = power > 0 ? power / crawler_power : 1;
+    const double rimpull_ratio = rimpull > 0 ? rimpull / reference_rimpull : 1;
+    // Power and stall force share one contribution. Missing measurements keep
+    // their share at the reference, while known differences still affect price.
+    return 0.25 + 0.30 * area_ratio + 0.25 * mass_ratio + 0.10 * power_ratio + 0.10 * rimpull_ratio;
+}
+
+static double plated_bucket_depth(const toml::array& shapes) {
+    constexpr double degrees_to_radians = 3.14159265358979323846 / 180;
+    double front = -std::numeric_limits<double>::infinity();
+    double back = -front;
+    for (const auto& row : shapes) {
+        const auto plate = toml::node_view{row};
+        if (!plate["grains"].value_or(false)) continue;
+        const auto half_height = positive_number(plate["box"][1]);
+        const auto half_depth = positive_number(plate["box"][2]);
+        const auto center = plate["at"][2].value<double>();
+        if (!center || !std::isfinite(*center) || half_height <= 0 || half_depth <= 0) continue;
+        const auto rotation = plate["rot_deg"];
+        if (rotation[1].value_or(0.0) != 0 || rotation[2].value_or(0.0) != 0) continue;
+        const double pitch = rotation[0].value_or(0.0) * degrees_to_radians;
+        if (!std::isfinite(pitch)) continue;
+        const double depth = std::abs(std::sin(pitch)) * half_height +
+                             std::abs(std::cos(pitch)) * half_depth;
+        front = std::max(front, *center + depth);
+        back = std::min(back, *center - depth);
+    }
+    return std::isfinite(front) && std::isfinite(back) ? front - back : 0;
+}
+
+// Compare the working envelopes of buckets. Width times depth times height
+// is a size proxy and does not model the volume the curved bucket can hold.
+static double bucket_size(const toml::table& item) {
+    const auto bucket = item["bucket"];
+    const double declared = 2 * positive_number(bucket["half_width"]) *
+                            positive_number(bucket["depth"]) * positive_number(bucket["wall_height"]);
+    if (std::isfinite(declared) && declared > 0) return declared;
+
+    const auto bodies = item["body"].as_array();
+    if (!bodies) return 0;
+    for (const auto& row : *bodies) {
+        const auto body = toml::node_view{row};
+        if (!item["hooks"] && body["name"].value_or(std::string_view{}) != "bucket") continue;
+        const auto shapes = body["shape"].as_array();
+        if (!shapes) continue;
+
+        const double face_height = positive_number(body["cut"]["face"]["height"]);
+        double largest = 0;
+        for (const auto& shape_row : *shapes) {
+            const auto shape = toml::node_view{shape_row};
+            const auto points = shape["profile"].as_array();
+            if (!points || points->size() < 2) continue;
+
+            double depth_min = std::numeric_limits<double>::infinity();
+            double depth_max = -depth_min;
+            double height_min = depth_min;
+            double height_max = depth_max;
+            for (size_t i = 0; i < points->size(); ++i) {
+                const auto point = shape["profile"][i];
+                const auto height = point[0].value<double>();
+                const auto depth = point[1].value<double>();
+                if (!height || !depth || !std::isfinite(*height) || !std::isfinite(*depth)) continue;
+                height_min = std::min(height_min, *height);
+                height_max = std::max(height_max, *height);
+                depth_min = std::min(depth_min, *depth);
+                depth_max = std::max(depth_max, *depth);
+            }
+            const double height = face_height > 0 ? face_height : height_max - height_min;
+            const double depth = depth_max - depth_min;
+            const double size = positive_number(shape["width"]) * height * depth;
+            if (height > 0 && depth > 0 && std::isfinite(size)) largest = std::max(largest, size);
+        }
+        if (largest > 0) return largest;
+        const double width = positive_number(body["cut"]["face"]["width"]);
+        if (width > 0 && face_height > 0) {
+            const double size = width * face_height * plated_bucket_depth(*shapes);
+            if (std::isfinite(size) && size > 0) return size;
+        }
+    }
+    return 0;
+}
+
+// Approximate the load as a box with a triangular heap across its width.
+static double estimated_bucket_capacity(const toml::table& item) {
+    const auto bucket = item["bucket"];
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    const double clear_width = 2 * positive_number(bucket["load_half_width"]);
+    const double clear_depth = bucket["lip_z"].value_or(missing) - bucket["back_z"].value_or(missing);
+    const double height = positive_number(bucket["wall_height"]);
+    const double heap = positive_number(bucket["heap"]);
+    if (clear_width > 0 && clear_depth > 0 && std::isfinite(clear_depth) && height > 0)
+        return clear_width * clear_depth * (height + 0.5 * heap);
+
+    const double width = 2 * positive_number(bucket["half_width"]);
+    const double depth = positive_number(bucket["depth"]);
+    if (width > 0 && depth > 0 && height > 0) {
+        // The kit's cutting width is nine tenths of the typical clear width.
+        return width / 0.9 * depth * (height + 0.5 * heap);
+    }
+    return bucket_size(item);
+}
+
+static double tool_width(const toml::table& item) {
+    const double cutting_width = positive_number(blade_face(item)["width"]);
+    if (cutting_width > 0) return cutting_width;
+
+    const auto shapes = item["body"][0]["shape"].as_array();
+    if (!shapes) return 0;
+    double left = std::numeric_limits<double>::infinity();
+    double right = -left;
+    for (const auto& row : *shapes) {
+        const auto shape = toml::node_view{row};
+        // Pitch preserves width. Fall back to mass if the full span is unavailable.
+        if (shape["rot_deg"][1].value_or(0.0) != 0 || shape["rot_deg"][2].value_or(0.0) != 0) continue;
+        const double box_half_width = positive_number(shape["box"][0]);
+        const double half_width = box_half_width > 0 ? box_half_width : 0.5 * positive_number(shape["width"]);
+        const double center = shape["at"][0].value_or(0.0);
+        if (half_width <= 0 || !std::isfinite(center)) continue;
+        left = std::min(left, center - half_width);
+        right = std::max(right, center + half_width);
+    }
+    return std::isfinite(left) && std::isfinite(right) ? right - left : 0;
+}
+
+static double attachment_multiplier(const toml::table& item, bool bucket, std::string& basis) {
+    // Stock large loader bucket and pallet forks, including the forks' two tines.
+    const double mass = body_mass(item);
+    const bool has_mass = mass > 0 && std::isfinite(mass);
+    const double mass_scale = has_mass ? std::sqrt(mass / (bucket ? 1670 : 550)) : 1;
+    const double size = bucket ? estimated_bucket_capacity(item) : tool_width(item);
+    if (size > 0 && std::isfinite(size)) {
+        const double size_scale = std::pow(size / (bucket ? large_loader_bucket_volume : 1.9), bucket ? 0.75 : 0.5);
+        basis += bucket ? " (estimated capacity" : " (working width";
+        basis += has_mass ? " and mass)" : ")";
+        if (!has_mass) return 0.2 + 0.8 * size_scale;
+        return bucket ? 0.2 + 0.6 * size_scale + 0.2 * mass_scale
+                      : 0.25 + 0.30 * size_scale + 0.45 * mass_scale;
+    }
+    if (has_mass) {
+        basis += " (mass)";
+        return 0.25 + 0.75 * mass_scale;
+    }
+    return 1;
+}
+
+static fs::path item_file(toml::node_view<const toml::node> row) {
+    auto file = fs::u8path(row["file"].value_or(std::string{}));
+    if (file.empty() || file.has_root_path() || file.has_parent_path() || file.extension() != ".toml")
+        throw std::runtime_error("Invalid item entry");
+    return file;
+}
+
+static double fitted_bucket_size(const toml::table& vehicle, const fs::path& folder,
+                                 const toml::array& items, double (*measure)(const toml::table&) = bucket_size) {
+    const double fixed_bucket = measure(vehicle);
+    if (fixed_bucket > 0) return fixed_bucket;
+
+    const auto attached = vehicle["bracket"]["start"].value<std::string_view>();
+    if (!attached || attached->empty()) return 0;
+    for (const auto& row : items) {
+        const auto entry = toml::node_view{row};
+        if (entry["id"].value<std::string_view>() != attached) continue;
+        const auto tool = read(folder / item_file(entry));
+        return tool["hooks"] ? measure(tool) : 0;
+    }
+    return 0;
+}
+
+std::optional<VehicleMeasurement> stock_vehicle_measurement(std::string_view id) {
+    if (id == "dozer") return VehicleMeasurement{"dozer", crawler_blade_width};
+    if (id == "hauler") return VehicleMeasurement{"hauler", articulated_hauler_volume};
+    if (id == "large_loader") return VehicleMeasurement{"loader", large_loader_bucket_volume};
+    if (id == "excavator") return VehicleMeasurement{"excavator", excavator_bucket_envelope};
+    return std::nullopt;
+}
+
+std::map<std::string, VehicleMeasurement, std::less<>> read_vehicle_measurements(
+    const fs::path& mods, const std::set<std::string, std::less<>>& loaded_ids) {
+    std::map<std::string, VehicleMeasurement, std::less<>> measured;
+    if (loaded_ids.empty()) return measured;
+
+    std::set<fs::path> visited;
+    std::set<std::string, std::less<>> seen_ids, ambiguous;
+    std::error_code error;
+    for (fs::directory_iterator folder(mods, error), end; !error && folder != end; folder.increment(error)) {
+        try {
+            const auto path = folder->path();
+            const auto manifest_path = path / "mod.toml";
+            if (!fs::is_regular_file(manifest_path) || !visited.insert(fs::canonical(path)).second) continue;
+            const auto manifest = read(manifest_path);
+            if (manifest["format"].value_or(0) != 2) continue;
+            const auto* items = manifest["item"].as_array();
+            if (!items) continue;
+            for (const auto& row : *items) {
+                const auto entry = toml::node_view{row};
+                const auto id = entry["id"].value_or(std::string{});
+                if (!loaded_ids.count(id)) continue;
+                if (!seen_ids.insert(id).second) {
+                    ambiguous.insert(id);
+                    continue;
+                }
+                try {
+                    const auto vehicle = read(path / item_file(entry));
+                    if (!vehicle["seat"]) continue;
+                    const auto group = category(vehicle);
+                    double size = 0.0;
+                    if (group == "dozer") {
+                        size = positive_number(blade_face(vehicle)["width"]);
+                        if (size > 0) measured.emplace(id, VehicleMeasurement{"dozer", size});
+                    } else if (group == "hauler") {
+                        size = bed_size(vehicle);
+                        if (std::isfinite(size) && size > 0) measured.emplace(id, VehicleMeasurement{"hauler", size});
+                    } else if (group == "loader" || group == "excavator") {
+                        size = fitted_bucket_size(vehicle, path, *items, estimated_bucket_capacity);
+                        if (std::isfinite(size) && size > 0)
+                            measured.emplace(id, VehicleMeasurement{group == "loader" ? "loader" : "excavator", size});
+                    }
+                } catch (const std::exception&) {
+                    // A missing or unsupported definition cannot confirm a match.
+                }
+            }
+        } catch (const std::exception&) {
+            // Ignore unrelated directories or invalid manifests.
+        }
+    }
+    for (const auto& id : ambiguous) measured.erase(id);
+    return measured;
+}
+
+static int scaled_price(int price, double multiplier) {
+    return static_cast<int>(std::clamp(std::round(price * multiplier), 1.0,
+                                       static_cast<double>(std::numeric_limits<int>::max())));
+}
+
+struct ModQuotes {
+    std::string id;
+    std::vector<Quote> quotes;
+};
+
+static std::optional<int> exact_price(toml::node_view<const toml::node> value, std::string_view source,
+                                      const std::string& key, std::vector<std::string>& warnings) {
+    if (!value) return {};
+    if (const auto number = value.value_exact<int64_t>();
+        number && *number > 0 && *number <= std::numeric_limits<int>::max())
+        return static_cast<int>(*number);
+    warnings.push_back(std::string(source) + ": invalid price for " + key + " (expected a positive integer)");
+    return {};
+}
+
+static toml::table read_manifest_prices(const std::string& text, const fs::path& path,
+                                        std::vector<std::string>& warnings) {
+    // The in-game Workshop publisher keeps the manifest but skips unreferenced files.
+    constexpr std::string_view prefix = "# paid-vehicles:";
+    std::istringstream lines(text);
+    if (text.compare(0, 3, "\xef\xbb\xbf") == 0) lines.seekg(3);
+    std::string prices;
+    for (std::string line; std::getline(lines, line);) {
+        const auto start = line.find_first_not_of(" \t");
+        if (start == line.npos || line.compare(start, prefix.size(), prefix) != 0) continue;
+        prices.append(line, start + prefix.size(), line.npos);
+        prices.push_back('\n');
+    }
+    if (prices.empty()) return {};
+    try {
+        return toml::parse(prices, path.u8string());
+    } catch (const std::exception& e) {
+        warnings.push_back(path.u8string() + ": invalid Paid Vehicles price comments: " + e.what());
+        return {};
+    }
+}
+
+static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
+                          const toml::table& player_prices, std::vector<std::string>& warnings) {
+    const auto manifest_path = folder / "mod.toml";
+    std::ifstream input(manifest_path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot open mod.toml");
+    const std::string manifest_text{std::istreambuf_iterator<char>(input), {}};
+    const auto manifest = toml::parse(manifest_text, manifest_path.u8string());
+    if (manifest["format"].value_or(0) != 2) return {};
+    auto mod = manifest["id"].value_or(std::string{});
+    auto items = manifest["item"].as_array();
+    if (mod.empty() || !items) throw std::runtime_error("Incomplete format 2 manifest");
+    const auto sidecar_path = folder / "paid-vehicles.toml";
+    const auto sidecar = read_optional(sidecar_path, warnings);
+    const auto manifest_prices = read_manifest_prices(manifest_text, manifest_path, warnings);
+    std::vector<Quote> quotes;
+    for (auto& row : *items) {
+        auto entry = toml::node_view{row};
+        auto id = entry["id"].value_or(std::string{});
+        if (id.empty()) throw std::runtime_error("Invalid item entry");
+        auto item = read(folder / item_file(entry));
+        if (!item.contains("seat") && !item.contains("hooks")) continue;
+        auto kind = category(item);
+        auto basis = kind;
+        const auto price_key = mod + "/" + id;
+        auto fixed_price = exact_price(player_prices["overrides"][mod][id], "Player prices.toml", price_key, warnings);
+        if (!fixed_price)
+            fixed_price = exact_price(settings["overrides"][mod][id], "Packaged prices.toml", price_key, warnings);
+        if (fixed_price) {
+            basis = "player override";
+        } else {
+            fixed_price = exact_price(sidecar["prices"][id], sidecar_path.u8string(), price_key, warnings);
+            if (!fixed_price) fixed_price = exact_price(manifest_prices[id], manifest_path.u8string(), price_key, warnings);
+            if (fixed_price) basis = "author price";
+        }
+
+        auto price = settings["prices"][kind].value<int>();
+        if (!price && kind == "bucket") price = 4500;
+        if (!price && kind == "attachment") price = 5000;
+        if (kind == "excavator") {
+            const auto vanilla_excavator = settings["vanilla"]["excavator"].value<int>();
+            if (vanilla_excavator && *vanilla_excavator > 0) price = vanilla_excavator;
+            else if (!price) price = 120000;
+        }
+        if (kind == "dozer") {
+            const auto vanilla_dozer = settings["vanilla"]["dozer"].value<int>();
+            if (vanilla_dozer && *vanilla_dozer > 0) price = vanilla_dozer;
+        }
+        if (kind == "loader") {
+            const auto vanilla_loader = settings["vanilla"]["large_loader"].value<int>();
+            if (vanilla_loader && *vanilla_loader > 0) price = vanilla_loader;
+        }
+        if (fixed_price) price = fixed_price;
+        if (!price || *price <= 0) throw std::runtime_error("Invalid price for " + id);
+        if (basis == "hauler") {
+            const double size = bed_size(item);
+            if (std::isfinite(size) && size > 0) {
+                // Same measurements from the official articulated hauler example.
+                // Half the reference price covers the vehicle, half scales with its bed.
+                price = scaled_price(*price, 0.5 + 0.5 * size / articulated_hauler_volume);
+                basis = "hauler (bed size)";
+            }
+        } else if (basis == "dozer") {
+            price = scaled_price(*price, dozer_price_multiplier(item));
+            basis = "dozer (blade, mass, drive)";
+        } else if (basis == "bucket" || basis == "attachment") {
+            price = scaled_price(*price, attachment_multiplier(item, kind == "bucket", basis));
+        } else if (basis == "loader" || basis == "excavator") {
+            const double size = fitted_bucket_size(item, folder, *items);
+            if (size > 0) {
+                // The loader numbers come from the kit. The excavator numbers
+                // are the stock bucket's width and profile bounds from data.pack.
+                const bool excavator = kind == "excavator";
+                const double factor = std::pow(size / (excavator ? excavator_bucket_envelope : loader_bucket_envelope), 0.75);
+                price = scaled_price(*price, excavator ? 0.5 + 0.5 * factor : factor);
+                basis += " (bucket size)";
+            }
+        }
+        if (!fixed_price && item["seat"]) {
+            const double drivetrain = engine_multiplier(item, kind) * transmission_multiplier(item, kind);
+            if (drivetrain != 1) {
+                price = scaled_price(*price, drivetrain);
+                basis += " + drivetrain";
+            }
+        }
+        auto name = item["name"].value_or(id);
+        auto group = vehicle_category(kind, name);
+        quotes.push_back({mod, id, std::move(name), basis, std::move(group), *price});
+    }
+    return {std::move(mod), std::move(quotes)};
+}
+
+Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const fs::path& player_price_file) {
+    Catalog result;
+    const auto settings = read(prices);
+    const auto player_prices = read_optional(player_price_file, result.warnings);
+    for (auto section : {"prices", "vanilla"}) {
+        auto table = settings[section].as_table();
+        if (!table) continue;
+        for (auto& [key, value] : *table) {
+            auto price = value.value<int>();
+            if (price && *price > 0) {
+                auto name = std::string(key.str());
+                if (std::string_view(section) == "vanilla") name = "vanilla/" + name;
+                result.prices.emplace(std::move(name), *price);
+            }
+        }
+    }
+    std::map<std::pair<std::string, std::string>, std::vector<Quote>> candidates;
+    std::set<fs::path> scanned;
+    std::set<std::string> earlier_mods;
+    for (auto& root : roots) {
+        if (!fs::is_directory(root)) continue;
+        std::set<std::string> root_mods;
+        for (auto& folder : fs::directory_iterator(root)) {
+            if (!fs::is_regular_file(folder.path() / "mod.toml")) continue;
+            try {
+                // A profile can link to an existing Workshop folder. Read that
+                // definition once when both paths reach the same directory.
+                if (!scanned.insert(fs::canonical(folder.path())).second) continue;
+                std::vector<std::string> mod_warnings;
+                auto mod = read_mod(folder.path(), settings, player_prices, mod_warnings);
+                if (mod.id.empty() || earlier_mods.count(mod.id)) continue;
+                result.warnings.insert(result.warnings.end(), std::make_move_iterator(mod_warnings.begin()),
+                                       std::make_move_iterator(mod_warnings.end()));
+                root_mods.insert(std::move(mod.id));
+                for (auto& quote : mod.quotes)
+                    candidates[{quote.mod, quote.item}].push_back(std::move(quote));
+            } catch (const std::exception& e) {
+                result.warnings.push_back(folder.path().u8string() + ": " + e.what());
+            }
+        }
+        // The game's local mod directory has priority over its Workshop copies.
+        earlier_mods.merge(root_mods);
+    }
+    for (auto& [id, matches] : candidates) {
+        if (matches.size() == 1) result.entries.push_back(std::move(matches.front()));
+        else result.warnings.push_back("Ambiguous definition: " + id.first + "/" + id.second);
+    }
+    return result;
+}

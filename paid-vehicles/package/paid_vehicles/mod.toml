@@ -1,0 +1,40 @@
+name = "Paid Vehicles"
+version = "0.1.16"
+description = "Buy and dispatch vehicles, attachments, and trailers in the Forward Station."
+loader = "2.4.0"
+events = ["frame"]
+
+[[setting]]
+name = "price catalog"
+default = "Alt+V"
+help = "Open or close the price catalog. Opening refreshes definitions."
+
+[[setting]]
+name = "next quote"
+default = "Alt+N"
+help = "Show the next machine or attachment."
+
+[[setting]]
+name = "station preview"
+default = "off"
+help = "Enable the single-player dispatch filter test on public game build 5c25db8fe242. Requires restarting Dirt Town."
+
+[[setting]]
+name = "preview vehicle rows"
+default = "dozer"
+help = "Comma-separated native vehicle IDs to show in the dispatch test. Restarts apply changes. Use an unknown ID to test a fleet with no vehicles."
+
+[[setting]]
+name = "vehicles shop"
+default = "on"
+help = "Show the Paid Vehicles catalogs in the Forward Station Shop. Requires restarting Dirt Town."
+
+[[setting]]
+name = "import Workshop vehicles"
+default = "on"
+help = "Link installed format 2 Workshop vehicle packs into your local mods folder on public game build 5c25db8fe242."
+
+[[setting]]
+name = "vehicle ownership"
+default = "on"
+help = "Require paid ownership of vehicles, attachments, and trailers in single-player Forward Station dispatch. Buy one of each model in the Shop."

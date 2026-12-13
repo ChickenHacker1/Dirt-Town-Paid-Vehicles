@@ -1,0 +1,22 @@
+#pragma once
+
+#include "../framework/station_catalog.hpp"
+#include "catalog.hpp"
+#include <string_view>
+
+using framework::StationCatalog;
+using framework::StationRow;
+
+enum class EquipmentKind { none, vehicle, attachment, trailer };
+
+EquipmentKind station_row_kind(uint16_t native_kind);
+
+struct EquipmentOffer {
+    std::string id;
+    std::string name;
+    std::string category;
+    int price;
+    EquipmentKind kind;
+};
+
+std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes);

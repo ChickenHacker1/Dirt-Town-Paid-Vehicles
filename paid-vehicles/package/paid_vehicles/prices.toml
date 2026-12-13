@@ -1,0 +1,28 @@
+# Provisional prices in game currency. Tune against mission payouts.
+[prices]
+hauler = 85000
+dozer = 100000
+carrier = 28000
+loader = 75000
+# Reference quotes for the stock large loader bucket and pallet forks.
+bucket = 4500
+attachment = 5000
+vehicle = 25000
+trailer = 15000
+
+# Players using the ZIP installation can keep their exact overrides in
+# Dirt Town/mod_configs/paid_vehicles/prices.toml. Overrides use two IDs:
+# [overrides.wheel_loader]
+# wheel_loader_bucket = 5000
+
+# Optional stock prices, including attachments and trailers by native ID.
+# The vanilla hauler, dozer, large loader and pickup inherit their
+# category prices unless overridden here.
+[vanilla]
+excavator = 120000
+medium_loader = 52000
+compactor = 42000
+hooklift = 48000
+bandvagn = 34000
+dirtbike = 4500
+snowmobile = 7000
