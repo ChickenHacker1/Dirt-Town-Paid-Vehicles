@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../framework/station_catalog.hpp"
+#include "framework/station_catalog.hpp"
 #include "catalog.hpp"
 #include <string_view>
 

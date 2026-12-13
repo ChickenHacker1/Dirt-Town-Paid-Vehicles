@@ -3,7 +3,7 @@
 #include "modloader.h"
 #include "vendor/toml.hpp"
 #include "workshop.hpp"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <fstream>

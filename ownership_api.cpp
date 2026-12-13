@@ -1,7 +1,7 @@
 #include "package/paid_vehicles/paid_vehicles_api.h"
 #include "ownership.hpp"
 #include "station.hpp"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include <cstring>
 
 namespace {

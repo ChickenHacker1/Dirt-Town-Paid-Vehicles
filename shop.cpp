@@ -4,7 +4,7 @@
 #include "shop.hpp"
 #include "station.hpp"
 #include "ownership.hpp"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include "imgui.h"
 #include <algorithm>
 #include <atomic>

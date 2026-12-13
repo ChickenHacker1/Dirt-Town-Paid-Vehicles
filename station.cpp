@@ -3,7 +3,7 @@
 #include "station.hpp"
 #include "shop.hpp"
 #include "ownership.hpp"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include <atomic>
 #include <cstddef>
 #include <cstring>

@@ -1,5 +1,5 @@
-/paid-vehicles/build/
-/paid-vehicles/Paid-Vehicles-*.zip
+/build/
+/Paid-Vehicles-*.zip
 
 .vs/
 *.dll

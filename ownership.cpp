@@ -2,7 +2,7 @@
 #include "modloader.h"
 #include "ownership.hpp"
 #include "package/paid_vehicles/paid_vehicles_api.h"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include <array>
 #include <atomic>
 #include <cmath>

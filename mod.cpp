@@ -3,7 +3,7 @@
 #include "catalog.hpp"
 #include "station.hpp"
 #include "workshop.hpp"
-#include "../framework/session_log.hpp"
+#include "framework/session_log.hpp"
 #include <cstdio>
 #include <cstdlib>
 
