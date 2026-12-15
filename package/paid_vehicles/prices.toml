@@ -15,14 +15,7 @@ trailer = 15000
 # [overrides.wheel_loader]
 # wheel_loader_bucket = 5000
 
-# Optional stock prices, including attachments and trailers by native ID.
-# The vanilla hauler, dozer, large loader and pickup inherit their
-# category prices unless overridden here.
-[vanilla]
-excavator = 120000
-medium_loader = 52000
-compactor = 42000
-hooklift = 48000
-bandvagn = 34000
-dirtbike = 4500
-snowmobile = 7000
+# Optional exact stock prices, including attachments and trailers by native ID.
+# These bypass the overall price multiplier. Unlisted equipment uses the normal Shop defaults.
+# [vanilla]
+# dozer = 100000

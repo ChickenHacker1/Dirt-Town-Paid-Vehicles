@@ -17,6 +17,7 @@ struct EquipmentOffer {
     std::string category;
     int price;
     EquipmentKind kind;
+    bool stock = false;
 };
 
 std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes);

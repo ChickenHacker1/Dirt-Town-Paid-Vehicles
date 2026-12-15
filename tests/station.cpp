@@ -44,8 +44,9 @@ bool owns_vehicle(uintptr_t, std::string_view id) { return purchased.count(id) !
 bool initialize_ownership(const MLApi&) { return true; }
 void enable_ownership() {}
 void begin_vehicle_shop(uintptr_t, uintptr_t, uintptr_t) {}
-void end_vehicle_shop() {}
+int end_vehicle_shop(int result) { return result; }
 bool initialize_vehicle_shop(const MLApi&, ReadStationCatalog, size_t) { return true; }
+bool initialize_vehicle_cleanup(const MLApi&) { return true; }
 
 int main() {
     std::array<uint8_t, online_offset + 1> site{};
@@ -62,11 +63,15 @@ int main() {
     for (const auto* id : {"dozer", "bucket", "tiltrotator", "trailer"}) {
         assert(!can_dispatch(id) && !can_order(id));
     }
+    assert(station_hides_placed_vehicle(dispatch_site, "dozer"));
+    for (const auto* id : {"bucket", "trailer", "forward_station", "pipe", "unknown"})
+        assert(!station_hides_placed_vehicle(dispatch_site, id));
     assert(can_dispatch("forward_station") && can_dispatch("pipe"));
     assert(can_order("forward_station") && can_order("pipe"));
 
     purchased.insert("dozer");
     assert(can_dispatch("dozer") && can_order("dozer"));
+    assert(!station_hides_placed_vehicle(dispatch_site, "dozer"));
     assert(!can_order("dozer", "bucket"));
     assert(!can_order("dozer", "tiltrotator"));
     assert(!can_order("dozer", "trailer"));
@@ -81,4 +86,5 @@ int main() {
     site[online_offset] = 0;
     paid = false;
     assert(!can_dispatch("dozer") && can_dispatch("bucket") && can_dispatch("trailer"));
+    assert(!station_hides_placed_vehicle(dispatch_site, "dozer"));
 }

@@ -1,8 +1,14 @@
+#define NOMINMAX
 #include <windows.h>
 #include "modloader.h"
 #include "catalog.hpp"
+#include "native_build.hpp"
+#include "native_site.hpp"
+#include "ownership.hpp"
 #include "station.hpp"
-#include "workshop.hpp"
+#include "vehicle_cleanup.hpp"
+#include "vehicle_entry.hpp"
+#include "framework/gui/gui.hpp"
 #include "framework/session_log.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -15,51 +21,181 @@ static Catalog catalog;
 static size_t current;
 static bool visible;
 static bool failed;
+static bool prices_loaded;
 static const char* mod = "paid_vehicles";
 
-const Catalog& refresh_price_catalog() {
-    catalog = {};
-    current = 0;
-    failed = false;
+bool initialize_pricing_editor(const MLApi& api);
+
+struct PricingPaths {
+    fs::path packaged, personal, global, map;
+    std::vector<fs::path> roots;
+};
+
+struct FileStamp {
+    fs::file_time_type modified{};
+    std::uintmax_t size = 0;
+    bool operator==(const FileStamp& other) const { return modified == other.modified && size == other.size; }
+};
+
+struct CatalogSource {
+    uintptr_t site = 0;
+    fs::path filename;
+    PricingPaths paths;
+    std::array<FileStamp, 4> stamps;
+};
+static CatalogSource source;
+
+static FileStamp stamp(const fs::path& path) {
+    if (path.empty()) return {};
+    std::error_code error;
+    const auto modified = fs::last_write_time(path, error);
+    if (error) return {};
+    const auto size = fs::file_size(path, error);
+    return error ? FileStamp{} : FileStamp{modified, size};
+}
+
+static std::array<FileStamp, 4> pricing_stamps(const PricingPaths& paths) {
+    return {stamp(paths.packaged), stamp(paths.personal), stamp(paths.global), stamp(paths.map)};
+}
+
+static fs::path game_directory() {
+    wchar_t game[32768];
+    const DWORD length = GetModuleFileNameW(nullptr, game, 32768);
+    if (!length || length >= 32768) throw std::runtime_error("Cannot locate game directory");
+    return fs::path(game).parent_path();
+}
+
+static fs::path pricing_config_directory(const fs::path& game_dir) {
+    return game_dir / "mod_configs" / "paid_vehicles";
+}
+
+static void initialize_global_pricing() noexcept {
     try {
-        wchar_t file[32768];
-        DWORD n = GetModuleFileNameW(module, file, 32768);
-        if (!n || n >= 32768) throw std::runtime_error("Cannot locate prices.toml");
-        const auto appdata = _wgetenv(L"APPDATA");
-        if (!appdata) throw std::runtime_error("APPDATA unavailable");
-        fs::path profiles = fs::path(appdata) / "Dirt Town";
-        std::vector<fs::path> roots;
-        if (fs::is_directory(profiles))
-            for (auto& p : fs::directory_iterator(profiles))
-                if (fs::is_directory(p.path() / "mods")) roots.push_back(p.path() / "mods");
-        if (roots.size() > 1) throw std::runtime_error("Multiple profiles: use the preview CLI with the intended mods folder");
-        wchar_t game[32768];
-        DWORD game_length = GetModuleFileNameW(nullptr, game, 32768);
-        if (!game_length || game_length >= 32768) throw std::runtime_error("Cannot locate game directory");
-        const auto game_dir = fs::path(game).parent_path();
-        auto workshop = game_dir.parent_path().parent_path() / "workshop/content/5275590";
-        if (!roots.empty()) prepare_workshop_import(roots.front(), workshop);
-        roots.push_back(workshop);
-        catalog = scan(roots, fs::path(file).parent_path() / "prices.toml",
-                       game_dir / "mod_configs/paid_vehicles/prices.toml");
-        framework::log(LogLevel::info, "catalog", "Pricing scan returned %zu quotes and %zu warnings",
-                       catalog.entries.size(), catalog.warnings.size());
-        for (const auto& warning : catalog.warnings)
-            framework::log(LogLevel::warning, "catalog", "%s", warning.c_str());
+        create_default_global_pricing(pricing_config_directory(game_directory()) / "tuning.toml");
+    } catch (const std::exception& error) {
+        framework::log(LogLevel::warning, "pricing", "Unable to create mod_configs/paid_vehicles/tuning.toml: %s",
+                       error.what());
+    }
+}
+
+static PricingPaths pricing_paths(const fs::path& filename) {
+    wchar_t file[32768];
+    DWORD n = GetModuleFileNameW(module, file, 32768);
+    if (!n || n >= 32768) throw std::runtime_error("Cannot locate prices.toml");
+    const auto game_dir = game_directory();
+    const auto config = pricing_config_directory(game_dir);
+    const auto profiles = pricing_site::local_root();
+    const auto map = pricing_site::local_map(filename, profiles);
+    PricingPaths paths{fs::path(file).parent_path() / "prices.toml", config / "prices.toml",
+                       config / "tuning.toml", map_pricing_path(map), {}};
+    if (!map.empty()) {
+        const auto mods = map.parent_path().parent_path().parent_path() / "mods";
+        if (fs::is_directory(mods)) paths.roots.push_back(mods);
+    } else if (!profiles.empty() && fs::is_directory(profiles)) {
+        for (const auto& profile : fs::directory_iterator(profiles))
+            if (fs::is_directory(profile.path() / "mods")) paths.roots.push_back(profile.path() / "mods");
+    }
+    if (paths.roots.size() > 1)
+        throw std::runtime_error("Multiple profiles: use the preview CLI with the intended mods folder");
+    paths.roots.push_back(game_dir.parent_path().parent_path() / "workshop/content/5275590");
+    return paths;
+}
+
+static void publish_catalog(Catalog next) {
+    next.revision = catalog.revision + 1;
+    catalog = std::move(next);
+    current = 0;
+    failed = !catalog.available;
+    prices_loaded = true;
+    if (!catalog.available) return;
+    framework::log(LogLevel::info, "catalog", "Pricing scan returned %zu quotes and %zu warnings",
+                   catalog.entries.size(), catalog.warnings.size());
+    for (const auto& warning : catalog.warnings)
+        framework::log(LogLevel::warning, "catalog", "%s", warning.c_str());
+}
+
+static const Catalog& reload_catalog(uintptr_t site, fs::path filename) {
+    source = {};
+    source.site = site;
+    source.filename = std::move(filename);
+    try {
+        source.paths = pricing_paths(source.filename);
+        source.stamps = pricing_stamps(source.paths);
+        const auto& paths = source.paths;
+        std::vector<std::string> warnings;
+        const auto global = read_global_pricing(paths.global, warnings);
+        const auto map = global.mode == PricingMode::global_only ? MapPricing{} : read_map_pricing(paths.map, warnings);
+        auto next = scan(paths.roots, paths.packaged, paths.personal, resolve_price_tuning(global, map.fields));
+        next.warnings.insert(next.warnings.end(), warnings.begin(), warnings.end());
+        publish_catalog(std::move(next));
     } catch (const std::exception& e) {
-        failed = true;
+        Catalog unavailable;
+        unavailable.available = false;
+        publish_catalog(std::move(unavailable));
         framework::log(LogLevel::error, "catalog", "Pricing scan failed: %s", e.what());
     }
     return catalog;
 }
 
+static fs::path catalog_site(uintptr_t site) {
+    try {
+        return pricing_site::native_filename(site);
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+const Catalog& refresh_price_catalog(uintptr_t site) {
+    return reload_catalog(site, catalog_site(site));
+}
+
+const Catalog& current_price_catalog(uintptr_t site) {
+    const auto filename = catalog_site(site);
+    if (!prices_loaded || site != source.site || filename != source.filename ||
+        pricing_stamps(source.paths) != source.stamps)
+        return reload_catalog(site, filename);
+    return catalog;
+}
+
+static void leave_site() {
+    visible = false;
+    prices_loaded = false;
+}
+
+static bool native_price_key(const char* setting, const char* default_key) {
+    char binding[48]{};
+    api->Setting(mod, setting, binding, sizeof(binding));
+    const char* name = binding[0] ? binding : default_key;
+    ImGuiKeyChord modifiers = 0;
+    for (const char* plus = std::strchr(name, '+'); plus; plus = std::strchr(name, '+')) {
+        const std::string_view modifier(name, plus - name);
+        if (modifier == "Alt") modifiers |= ImGuiMod_Alt;
+        else if (modifier == "Ctrl") modifiers |= ImGuiMod_Ctrl;
+        else if (modifier == "Shift") modifiers |= ImGuiMod_Shift;
+        else if (modifier == "Super") modifiers |= ImGuiMod_Super;
+        else return false;
+        name = plus + 1;
+    }
+    if (ImGui::GetIO().KeyMods != modifiers) return false;
+    for (auto key = ImGuiKey_Tab; key <= ImGuiKey_F24; key = static_cast<ImGuiKey>(key + 1)) {
+        if (_stricmp(ImGui::GetKeyName(key), name) == 0) return ImGui::IsKeyPressed(key, false);
+    }
+    return false;
+}
+
 static void frame(uintptr_t site) {
-    if (!site) return;
+    if (site) observe_vehicle_entry_site(site);
+    track_vehicle_cleanup_frame(*api, site);
+    if (!site) {
+        leave_site();
+        return;
+    }
     if (api->KeyPressed(mod, "price catalog")) {
         visible = !visible;
-        if (visible) refresh_price_catalog();
+        if (visible) refresh_price_catalog(site);
     }
     if (!visible) return;
+    current_price_catalog(site);
     char line[512]{}, hint[512]{}, key[48]{};
     MLCard card{};
     card.title = "Paid Vehicles | Price preview";
@@ -80,16 +216,61 @@ static void frame(uintptr_t site) {
     api->Card(&card);
 }
 
+static void native_price_frame(uintptr_t site) {
+    if (site) observe_vehicle_entry_site(site);
+    if (!site) {
+        leave_site();
+        return;
+    }
+    const auto gui = framework::gui::capture(*api);
+    const framework::gui::FrameScope frame(gui);
+    auto* font = static_cast<ImFont*>(gui.font_bold);
+    if (!frame || !font) return;
+    if (native_price_key("price catalog", "Alt+V")) {
+        visible = !visible;
+        if (visible) refresh_price_catalog(site);
+    }
+    if (!visible) return;
+    current_price_catalog(site);
+    std::string text = "Paid Vehicles | Price preview\n";
+    if (catalog.entries.empty()) {
+        text += failed || !catalog.warnings.empty() ? "Catalog error. See modloader.log."
+                                                    : "No local format 2 vehicles or tools found.";
+    } else {
+        if (native_price_key("next quote", "Alt+N")) current = (current + 1) % catalog.entries.size();
+        const auto& quote = catalog.entries[current];
+        text += quote.name + "   $" + std::to_string(quote.price) + "\n" + quote.mod + " / " + quote.item +
+                " | " + quote.basis;
+    }
+    framework::gui::hud_label(*font, gui.scale, text, framework::gui::HudCorner::top_left);
+}
+
+static void* original_hud;
+
+static void draw_with_price_catalog(uintptr_t renderer, uintptr_t site) {
+    reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(original_hud)(renderer, site);
+    native_price_frame(site);
+}
+
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         module = instance;
         api = MLBind();
-        if (api) {
-            framework::start_session_log(*api, mod, "0.1.16");
-            if (!api->Subscribe(mod, ML_FRAME, reinterpret_cast<void*>(&frame)))
+        if (api && native_build::supported(*api)) {
+            framework::start_session_log(*api, mod, "0.1.37");
+            initialize_global_pricing();
+            const bool subscribed = api->engine ? framework::gui::subscribe_frame(*api, mod, frame) :
+                api->HookCall(mod, 0x9121F6, 0xCE8D00, reinterpret_cast<void*>(&draw_with_price_catalog),
+                              &original_hud) != 0;
+            if (!subscribed)
                 framework::log(LogLevel::error, "startup", "Price catalog frame event unavailable");
-            initialize_workshop_import(*api);
-            initialize_station_preview(*api);
+            const bool save_ready = initialize_ownership(*api);
+            initialize_station_preview(*api, save_ready);
+            initialize_vehicle_market(*api, &current_price_catalog);
+            if (!initialize_vehicle_entry(*api))
+                framework::log(LogLevel::error, "startup", "Vehicle entry hooks unavailable");
+            if (!initialize_pricing_editor(*api))
+                framework::log(LogLevel::error, "startup", "Map pricing editor hooks unavailable");
         }
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
         framework::close_session_log();

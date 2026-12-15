@@ -40,9 +40,46 @@ Use the built-in catalog ID for stock equipment and the manifest item ID for off
 
 The setter is idempotent. The game records changes the next time it saves. Grants and revocations carry no charge or refund.
 
+## Read shop prices and affordability
+
+Paid Vehicles 0.1.17 extends the same version 1 table with `visit_vehicles`. Check that the returned `size` covers the extended table before calling it. The visitor receives loaded vehicle model IDs, shop categories, current prices, ownership and affordability for the active save. Copy any strings needed after the callback. An unowned vehicle is affordable when the player can buy one at its current shop price. The query makes no purchase and returns `PV_VISIT_OK` on success or `PV_OWNERSHIP_UNAVAILABLE` when the active vehicle economy cannot be read.
+
+Read offers again when you need the current price or affordability. The visitor uses the active site's [map pricing and player fallback mode](PRICING.md) even before opening the Shop.
+
 | Result | Meaning |
 | --- | --- |
 | `PV_OWNERSHIP_OWNED` | The model is owned. |
 | `PV_OWNERSHIP_UNOWNED` | The model is unowned. |
 | `PV_OWNERSHIP_UNKNOWN_ITEM` | The ID did not match a supported catalog item. |
 | `PV_OWNERSHIP_UNAVAILABLE` | The ownership system was inactive, the input state was invalid, or the change could not be applied. |
+
+## Lend or lock a placed vehicle
+
+Paid Vehicles 0.1.27 adds the separate `PVGetVehicleAccessApi` export. `PVGetOwnershipApi` version 1 remains compatible with existing callers. Use the same stock or manifest model ID as the Shop. An override applies to every placed copy of that model on the active site, including modded vehicles. With no override, entry follows the model's Paid Vehicles ownership.
+
+| Call or rule | Effect |
+| --- | --- |
+| `get_access(site, model_id)` | Returns whether entry is currently allowed. |
+| `PV_VEHICLE_ACCESS_FORCE_ALLOW` | Lets the player enter a placed vehicle, including an unowned model. |
+| `PV_VEHICLE_ACCESS_FORCE_DENY` | Blocks entry, including to an owned model. A player already aboard can leave normally. |
+| `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` | Clears the override so entry follows ownership again. |
+
+Both functions return `PV_VEHICLE_ACCESS_ALLOWED` or `PV_VEHICLE_ACCESS_DENIED` on success. `PV_VEHICLE_ACCESS_UNKNOWN_MODEL` means the ID is absent from the loaded vehicle catalog or belongs to equipment such as an attachment. `PV_VEHICLE_ACCESS_UNAVAILABLE` covers inactive ownership or entry hooks, a different site, an invalid rule, and calls from outside the active gameplay thread. Call from main-thread `ML_FRAME` or `ML_TICK` after Paid Vehicles sees the active site's first gameplay frame. Pass the current callback's site each time.
+
+Overrides affect driver entry, passenger boarding, vehicle switching, and timed entry into an existing vehicle. Ownership, dispatch, and cash are unaffected. Overrides expire when the site closes or a save is loaded. Save restoration and scripted direct seating continue to use the game's own rules. If a placed vehicle has no recognized model ID, Paid Vehicles leaves its entry to the game and logs the first unresolved attempt in the session.
+
+```cpp
+int32_t allow_mission_dozer(uintptr_t site) {
+    HMODULE module = GetModuleHandleW(L"paid_vehicles.dll");
+    if (!module) module = GetModuleHandleW(L"paid_vehicles.1.dll");
+    if (!module) return PV_VEHICLE_ACCESS_UNAVAILABLE;
+
+    const auto get_access = reinterpret_cast<PVGetVehicleAccessApiFn>(
+        GetProcAddress(module, "PVGetVehicleAccessApi"));
+    const auto* api = get_access ? get_access(PV_VEHICLE_ACCESS_API_V1) : nullptr;
+    if (!api || api->size < sizeof(PVVehicleAccessApi)) return PV_VEHICLE_ACCESS_UNAVAILABLE;
+    return api->set_access(site, "dozer", PV_VEHICLE_ACCESS_FORCE_ALLOW);
+}
+```
+
+When the mission finishes, call `set_access` with `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` to end the loan, or with `PV_VEHICLE_ACCESS_FORCE_DENY` to prevent re-entry even if the player owns the model.

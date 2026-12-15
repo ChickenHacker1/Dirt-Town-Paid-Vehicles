@@ -1,64 +1,85 @@
-# Paid Vehicles 0.1.16
+# Paid Vehicles
 
-Paid Vehicles adds save-backed equipment purchases to the Forward Station. Open a site and press **Alt+V** to show or refresh the price scanner for official format 2 files. Press **Alt+N** to cycle through those quotes. Both keys can be changed in the loader settings.
+Paid Vehicles is a standalone Dirt Town mod that adds equipment purchases and ownership to the Forward Station. Players can buy stock and compatible modded vehicles, attachments, and trailers. Equipment authors can set prices, map creators can tune purchase prices for a site, and code mods can build progression around ownership and vehicle access.
 
-Code mods can query, grant, or revoke equipment ownership through the [ownership API](package/paid_vehicles/OWNERSHIP-API.md).
+## Install and play
 
-## Install
+Paid Vehicles 0.1.37 supports Windows x64, Dirt Town 0.2.0 public Steam build 27366926 (`25c710534b58`), and Dirt Town Mod Loader 4.0.1. Install the loader's player ZIP before installing Paid Vehicles. [Dirt Town Mod Loader 4.0.1](https://github.com/veilednet/DirtTownModLoader/releases/tag/v4.0.1)
 
-With Dirt Town closed, copy the entire `package/paid_vehicles` folder into the game's `mods` folder alongside `mod_loader`. The resulting path ends in `mods/paid_vehicles/paid_vehicles.dll`. This code mod targets the Windows x64 community loader 2.4.0 SDK.
+1. Close Dirt Town and place `Paid-Vehicles-0.1.37.zip` in the `mods` folder beside `dirttown.exe`. Leave the ZIP intact.
+2. When updating, move the older Paid Vehicles ZIP or unpacked folder out of `mods` so the loader sees one copy.
+3. Launch a single-player site. Open **Forward Station → Shop**, choose a vehicle, attachment, or trailer, and confirm the purchase.
 
-The HUD reads unpacked mod folders under the local Dirt Town profile and the game's Steam library Workshop directory. Each definition must have a format 2 manifest directly in its mod folder. Scanning files can include a disabled mod and cannot attest to station availability. An empty catalog means no matching definitions were discovered. For multiple local profiles use the CLI with an explicit root.
+Purchases use the in-game balance and unlock one unit per model for dispatch. Ownership is recorded in the site's normal terrain save. A dispatch that includes a separately listed fitted attachment also requires ownership of that attachment. Placed vehicles with a recognized model ID require ownership for entry by default. The game continues to handle Materials purchases.
 
-## Troubleshooting
+Dirt Town loads Workshop equipment directly. The Shop prices the compatible equipment the game exposes in its station catalog. Generated prices are provisional. A fresh save with little or no money may need a starting equipment grant, mission payouts, or custom pricing to get going.
 
-Paid Vehicles writes a timestamped file under `mods/logs/paid_vehicles` each time Dirt Town starts. It keeps the current session and the two most recent previous sessions. If another process holds an older file open, the log records the cleanup failure and the next launch retries it. These messages also go to `mods/modloader.log`.
+To temporarily restore standard dispatch and entry rules, set `vehicle ownership = off` in `mod_configs/paid_vehicles.ini` and restart. Set `vehicles shop = off` to disable the added Shop catalogs.
 
-The first entry gives the mod version, game build, loader version, and process ID. Each entry identifies the affected component, including Shop, Workshop import, price scanning, dispatch, and ownership. For a bug report, include the session where the issue occurred and the steps that triggered it.
+## For equipment mod authors
 
-## Pricing and verification
+Use the `id` from the item's `[[item]]` entry in your format 2 `mod.toml`. Choose a distinct item ID so Paid Vehicles can match it to the game's station catalog. Exact author prices and calculated quotes require the item to be loaded by Dirt Town before it can appear in the Shop.
 
-Edit `prices.toml` beside the DLL to set positive integer reference prices or a per-item override. The defaults are provisional gameplay values. Haulers with a single measurable hopper use the official articulated hauler as their reference. Half the base price is fixed and half scales with relative cargo space. The estimate uses the sloped sides, upright walls, front-to-lip length and declared heap height. A hauler with missing geometry keeps its base before the drivetrain adjustment. Exact overrides take priority.
+- **Steam Workshop.** Add a comment such as `# paid-vehicles: heavy_rock_bucket = 12500` to your manifest. The comment travels with the manifest through Dirt Town's Workshop publisher.
+- **Complete folder download.** Include `paid-vehicles.toml` beside the manifest and put your item prices under `[prices]`.
+- **Calculated prices.** Supply the equipment's usual Dirt Town specs, such as engine power, gearing, cargo space, blade size, or bucket geometry. Paid Vehicles fills in a quote using the available measurements and the appropriate reference prices.
 
-Dozers use the official crawler dozer as the pricing reference. Before the transmission adjustment, the price is 25% fixed, 30% proportional to blade face area, 25% proportional to total body mass, and 20% tied to the drive, split equally between engine power and rated track push at stall. Each measurement is relative to the crawler's. A missing measurement keeps its share at the reference value. Set `[vanilla].dozer` to change the anchor or use `[overrides]` to set an exact item price.
+Use positive whole amounts in game currency. The Shop shows the final quote after applying any local player overrides. Press **Alt+V** to open or refresh the read-only price preview and **Alt+N** to cycle through scanned definitions. The preview can include files from disabled packs. Check the Shop to confirm the game has loaded the item. [Equipment author guide and examples](MOD-AUTHOR-GUIDE.md)
 
-Loaders with measurable buckets scale from the official large wheel loader and bucket. The bucket adjustment uses the relative product of width, depth and height raised to the 0.75 power. The price grows more slowly than bucket size. The scanner reads declared bucket dimensions or estimates the working envelope from the bucket's side profile and cut face. A bracket's default bucket can supply measurements when its definition shares the mod manifest. Loaders without comparable bucket dimensions use the reference before the drivetrain adjustment.
+## For map creators
 
-Excavators use the same bucket geometry estimate, compared with the stock digging bucket profile. Half of the excavator's base price scales with its relative bucket size. For a bucket built out of soil-contact boxes, the scanner can estimate depth by projecting pitch-rotated plates along the fore-aft axis. These are geometric comparisons. Rated bucket volume, payload and deck capacity require explicit specifications. The official deck table only identifies the body that carries equipment.
+1. Open a saved local map in the site editor and click **Pricing** in the bottom toolbar.
+2. Check **Set** next to the fields you want the map to supply. Use the **Overall price multiplier** to scale calculated prices, or adjust individual weights such as cargo space, engine power, and gearing. A component weight of `1.0` uses its standard influence. Values such as `0.5` and `1.5` reduce or increase that influence.
+3. Click **Save map pricing**. When sharing the map, include the generated `<map>.paid-vehicles.toml` alongside the map's `<map>.toml` in the local site folder, `%APPDATA%/Dirt Town/<profile>/sites/<map>/`. Keep both files together and give them the same map name.
 
-Automatic vehicle quotes account for engine size when the definition supplies it. Non-dozer tracked and wheeled machines use engine power. Road drives use declared peak torque. The engine multiplier is 88% fixed plus 12% times the square root of the ratio to its reference. The stock large loader, hauler, excavator and pickup supply their own references. Other power-driven categories use the crawler's power as a provisional reference. The transmission multiplier changes by 2 percentage points per forward gear relative to four forward gears on a wheel drive or three on a road drive. Wheel drives also change by 1 point per reverse gear relative to one. Hydrostatic drives change by 1.5 points per selectable range relative to two for excavators or three for other tracked equipment. The vanilla prices serve as the reference quotes, and exact item overrides take priority.
+The companion file contains only the controls you set. The player's tuning mode determines whether the map takes priority and which settings fill in the unchecked fields. Exact item prices use the specified amounts and bypass the map multiplier. [Map packaging and tuning guide](package/paid_vehicles/PRICING.md)
 
-Standalone modded buckets scale from the stock large loader bucket's price, size and mass. The capacity estimate uses the clear load width, depth and wall height when available, with a triangular allowance for heap height. It can also use the kit's basic bucket dimensions or a measured envelope. Other tools scale from the stock pallet forks using tool mass and lateral span. Cutting-face width takes priority over the span of the tool's shapes. With partial measurements, the estimate uses the available data. Set `[prices].bucket` or `[prices].attachment` to tune the reference quotes, or use `[overrides.<mod_id>]` with the attachment's item ID to set an exact price.
+## For code mod developers
 
-### Author prices and player overrides
+Include [`paid_vehicles_api.h`](package/paid_vehicles/paid_vehicles_api.h) and resolve the versioned exports from the loaded Paid Vehicles DLL. Make calls from a main-thread `ML_FRAME` or `ML_TICK` callback with its current `site` value. Check the API version and table size before reading optional entries. If Paid Vehicles is an optional integration, handle a missing DLL or export and an unavailable result when there is no active single-player economy.
 
-Use price comments in `mod.toml` for Steam Workshop releases. Dirt Town's built-in publisher omits extra files, including `paid-vehicles.toml`. A complete folder download can include the separate file. The [mod author guide](MOD-AUTHOR-GUIDE.md) shows both formats and how to check a quote.
+| Export | What you can do |
+| --- | --- |
+| `PVGetOwnershipApi` | Check, grant, or revoke ownership for loaded equipment. Use `visit_vehicles` to read current vehicle offers, prices, ownership, and affordability for the active site. |
+| `PVGetVehicleAccessApi` | Read or temporarily override entry permission for all placed copies of a vehicle model during the active site session. |
 
-For a player override that survives mod updates, create `mod_configs/paid_vehicles/prices.toml` in the Dirt Town installation folder. Use the pack's manifest `id` after `overrides.`, then its item IDs.
+For example, a mission mod can check whether the player owns a dozer, grant one as a reward, or lend a placed dozer for a job. Ownership grants are saved on the game's next normal save. For a loan, use `PV_VEHICLE_ACCESS_FORCE_ALLOW` during the job and restore `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` when it ends. Temporary entry overrides expire when the site closes or a save is loaded. [API reference and C++ examples](package/paid_vehicles/OWNERSHIP-API.md)
+
+## Player price overrides
+
+Create `mod_configs/paid_vehicles/prices.toml` in the Dirt Town installation folder to set exact item prices. Use `[vanilla]` with the native item ID for stock equipment, and `[overrides.<mod_id>]` with the manifest item ID for modded equipment.
 
 ```toml
+[vanilla]
+dozer = 65000
+
 [overrides.my_tool_pack]
 heavy_rock_bucket = 10000
 ```
 
-Paid Vehicles uses the personal override first, then any override beside the DLL, then the author's sidecar price, then the author's manifest comment, then the calculated quote. Individual invalid prices fall through to the next source. Switch to another Shop tab and back to load edits.
+For modded items, Paid Vehicles uses the first valid exact price from the personal override, packaged override, author sidecar, and author manifest comment, in that order. Items without a valid exact price receive a calculated quote. Personal stock prices take priority over packaged stock prices.
 
-### Verify prices
+To adjust calculated prices across equipment, edit `mod_configs/paid_vehicles/tuning.toml`, which Paid Vehicles creates on launch if missing. The three modes are **map first with global fallback**, **global only**, and **map first with built-in defaults fallback**. Tuning applies per field. [Configuration keys and ranges](package/paid_vehicles/PRICING.md)
 
-From an x64 Visual Studio developer prompt, run `build.cmd` from this directory. To use a different SDK location, pass the folder containing `modloader.h` as the first argument. To preview a specific set of files, run:
+## Debugging and support
 
-```powershell
-.\build\price-preview.exe .\package\paid_vehicles\prices.toml 'C:\path\to\extracted-kit\examples'
+- **Clear a test site.** Set `spawner = true` in `mod_configs/mod_loader.ini` if the Spawner is disabled. In a single-player site, press **F10** and use **Paid Vehicles: Debug despawn all equipment**. The confirmation includes owned equipment. The Forward Station stays on the site, and a later terrain save can persist the removals. [Debug cleanup details](package/paid_vehicles/DEBUG-CLEANUP.md)
+- **Report a problem.** Include your game build, Mod Loader version, Paid Vehicles version, and steps to reproduce it. Attach the relevant session log from `mods/logs/paid_vehicles/`. Paid Vehicles also writes to `mods/modloader.log`.
+
+## Build from source
+
+Use an x64 Visual Studio Developer Command Prompt and the Mod Loader 4.0.1 SDK. Run `build.cmd` with the path to the SDK folder that contains `modloader.h`. The [shared GUI headers](framework/gui) and [Dear ImGui sources](vendor/imgui) are part of this checkout and compile into the DLL. The build writes the DLL to `package/paid_vehicles/` and the pricing CLI to `build/`. [Mod Loader SDK](https://github.com/veilednet/DirtTownModLoader/blob/v4.0.1/docs/CODE_MODS.md)
+
+```bat
+build.cmd "C:\path\to\mod-loader\sdk"
 ```
 
-On game build `5c25db8fe242`, open **Forward Station → Shop** in a single-player site. Select **Vehicles**, **Attachments**, or **Trailers**, choose an item, and confirm the purchase. The game debits the balance and makes the item available on its dispatch tab immediately. A vehicle order that includes a separate fitted attachment requires ownership of that attachment. A normal game save keeps both the debit and ownership. Loading an earlier save restores the equipment and balance from that point.
+To preview quotes for a set of equipment definitions, run:
 
-Ownership covers one unit per model per save. Equipment already placed on the map stays in the world. Its dispatch listing depends on a Paid Vehicles purchase, including equipment already fitted to a vehicle. F10 and other debug spawn routes are outside the station gate. Set `vehicle ownership = off` in `mod_configs/paid_vehicles.ini` and restart to restore the standard dispatch rules. Set `vehicles shop = off` to disable the added catalogs. The game keeps previous purchase records in the save.
+```powershell
+.\build\price-preview.exe .\package\paid_vehicles\prices.toml 'C:\path\to\mods'
+```
 
-The Attachments and Trailers tabs use the game's dispatch catalog. Stock items already sold by the game keep their Shop prices. Stock items newly offered for sale use provisional prices, which can be overridden by native item ID under `[vanilla]` in `prices.toml`. A modded attachment receives its calculated quote when the game exposes that attachment in the dispatch catalog. Materials use the game's Shop, and the Forward Station remains available as a delivery point.
+The CLI uses the same pricing scanner as the Paid Vehicles DLL, including the stock references, equipment geometry estimates, and drivetrain adjustments. See the [pricing guide](package/paid_vehicles/PRICING.md) for CLI arguments that reproduce a map's tuning and player overrides.
 
-The Vehicles Shop includes every vehicle row accepted by Dirt Town. A new stock or modded vehicle without pricing metadata gets a provisional quote under Other. On this public build, Dirt Town may mistake Workshop vehicle packs for maps. Paid Vehicles links installed format 2 packs with seated vehicles into the game's native mods folder before the game scans it. Existing local mods take priority. Junctions point to the Workshop downloads, so the mod files are shared and Steam can update them in place. Newly subscribed packs appear when the game next loads its vehicle catalog. If the loader starts after that scan, the Shop prepares the links and asks for a restart. Set `import Workshop vehicles = off` to stop creating new links.
-
-After building, run `tests\run-shop-navigation.cmd` from an x64 Visual Studio developer prompt to check price override precedence, Shop navigation, purchases, dispatch authorization, and ownership API changes restored from a simulated save. Pass the SDK folder as the first argument if you used a custom SDK path for the build.
-
-The CLI and DLL share the same pricing scanner. The [Forward Station preview](STATION-PREVIEW.md) describes the older test-fleet mode, which can run with vehicle ownership switched off.
+After building, run `tests\run-shop-navigation.cmd "C:\path\to\mod-loader\sdk"` to check price resolution, Shop input, dispatch, cleanup, and ownership. Run `tests\run-shipping.cmd "C:\path\to\Dirt Town\dirttown.exe" "C:\path\to\mod-loader\sdk"` for the native build checks and loader fixture. The shipping test uses Python. [Project license](LICENSE) · [Third-party notices](package/paid_vehicles/THIRD-PARTY-LICENSES.txt)

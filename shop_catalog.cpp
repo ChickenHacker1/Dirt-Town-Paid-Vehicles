@@ -62,7 +62,7 @@ EquipmentKind station_row_kind(uint16_t native_kind) {
 
 std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes) {
     std::vector<EquipmentOffer> offers;
-    if (!station.rows || station.count > 4096) return offers;
+    if (!quotes.available || !station.rows || station.count > 4096) return offers;
 
     std::map<std::string_view, const Quote*> by_item;
     for (const auto& q : quotes.entries) {
@@ -93,8 +93,9 @@ std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_cou
             int baseline = known ? v->default_price : read_price(quotes, fallback_category, fallback);
             if (known && (v->id == "hauler" || v->id == "dozer" || v->id == "large_loader" || v->id == "truck"))
                 baseline = read_price(quotes, v->category, baseline);
-            int price = read_price(quotes, "vanilla/" + std::string(row.name), baseline);
-            offers.push_back({row.name, label, category, price, kind});
+            const auto exact = quotes.prices.find("vanilla/" + std::string(row.name));
+            const int price = exact == quotes.prices.end() ? automatic_price(baseline, quotes.tuning) : exact->second;
+            offers.push_back({row.name, label, category, price, kind, true});
             continue;
         }
         auto found = by_item.find(row.name);
@@ -103,7 +104,8 @@ std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_cou
         if (quote && (kind == EquipmentKind::trailer || tool_quote == (kind == EquipmentKind::attachment))) {
             offers.push_back({row.name, label, quote->category, quote->price, kind});
         } else {
-            offers.push_back({row.name, label, fallback_category, read_price(quotes, fallback_category, fallback), kind});
+            const int baseline = read_price(quotes, fallback_category, fallback);
+            offers.push_back({row.name, label, fallback_category, automatic_price(baseline, quotes.tuning), kind});
         }
     }
     std::sort(offers.begin(), offers.end(), [](const EquipmentOffer& a, const EquipmentOffer& b) {

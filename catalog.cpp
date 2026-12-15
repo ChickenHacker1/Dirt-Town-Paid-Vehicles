@@ -1,16 +1,21 @@
+#define NOMINMAX
+#include <windows.h>
 #include "catalog.hpp"
 #include "vendor/toml.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
+#include <locale>
 #include <map>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 
 namespace fs = std::filesystem;
 
@@ -27,6 +32,134 @@ static toml::table read_optional(const fs::path& path, std::vector<std::string>&
         warnings.push_back(path.u8string() + ": " + e.what());
     }
     return {};
+}
+
+static PriceOverrides read_price_fields(const toml::table& settings, const fs::path& path,
+                                         std::vector<std::string>& warnings) {
+    PriceOverrides fields{};
+    const auto* table = settings["tuning"].as_table();
+    if (!table) {
+        if (settings.contains("tuning")) warnings.push_back(path.u8string() + ": invalid [tuning] table");
+        return fields;
+    }
+    for (const auto& [key, value] : *table) {
+        const auto field = std::find_if(price_fields.begin(), price_fields.end(),
+            [&](const PriceField& entry) { return key.str() == entry.key; });
+        if (field == price_fields.end()) {
+            warnings.push_back(path.u8string() + ": unknown price tuning control " + std::string(key.str()));
+            continue;
+        }
+        const size_t i = field - price_fields.begin();
+        const auto number = value.is_number() ? value.value<double>() : std::nullopt;
+        if (number && valid_price_control(i, *number)) fields[i] = *number;
+        else warnings.push_back(path.u8string() + ": invalid value for " + std::string(key.str()) + "; using fallback");
+    }
+    return fields;
+}
+
+GlobalPricing read_global_pricing(const fs::path& path, std::vector<std::string>& warnings) {
+    const auto settings = read_optional(path, warnings);
+    GlobalPricing global{read_price_fields(settings, path, warnings)};
+    if (const auto mode = settings["mode"]) {
+        const auto parsed = parse_pricing_mode(mode.value_or(std::string_view{}));
+        if (parsed) global.mode = *parsed;
+        else warnings.push_back(path.u8string() + ": invalid mode; using map first, global fallback");
+    }
+    return global;
+}
+
+void create_default_global_pricing(const fs::path& path) {
+    fs::create_directories(path.parent_path());
+    const auto status = fs::symlink_status(path);
+    if (fs::is_directory(status)) throw std::runtime_error("tuning.toml is a directory");
+    if (fs::exists(status)) return;
+
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text << "# Paid Vehicles player-wide pricing\n"
+         << "# Modes: \"" << map_first_global_mode << "\", \"" << global_only_mode
+         << "\", \"" << map_first_defaults_mode << "\"\n"
+         << "mode = \"" << map_first_global_mode << "\"\n\n"
+         << "# Overall multiplier: " << price_fields.front().minimum << " to " << price_tuning_maximum
+         << "; other weights: 0 to " << price_tuning_maximum << ".\n"
+         << "[tuning]\n";
+    const PriceTuning defaults;
+    for (size_t i = 0; i < price_fields.size(); ++i)
+        text << price_fields[i].key << " = " << toml::value{defaults.values[i]} << '\n';
+    const auto content = text.str();
+
+    auto temp = path;
+    temp += ".tmp-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
+    const HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        throw std::system_error(GetLastError(), std::system_category(), "Cannot create temporary tuning file");
+    const DWORD size = static_cast<DWORD>(content.size());
+    DWORD written = 0;
+    DWORD error = ERROR_SUCCESS;
+    if (!WriteFile(file, content.data(), size, &written, nullptr)) error = GetLastError();
+    else if (written != size) error = ERROR_WRITE_FAULT;
+    if (!CloseHandle(file) && error == ERROR_SUCCESS) error = GetLastError();
+    if (error == ERROR_SUCCESS) {
+        // Publish only the complete file. A concurrent writer may have already created the destination.
+        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return;
+        error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) error = ERROR_SUCCESS;
+    }
+    DeleteFileW(temp.c_str());
+    if (error != ERROR_SUCCESS)
+        throw std::system_error(error, std::system_category(), "Cannot publish default tuning file");
+}
+
+fs::path map_pricing_path(fs::path native_map) {
+    if (!native_map.empty()) native_map.replace_extension(L".paid-vehicles.toml");
+    return native_map;
+}
+
+MapPricing read_map_pricing(const fs::path& path, std::vector<std::string>& warnings) {
+    if (path.empty()) return {};
+    try {
+        const auto status = fs::symlink_status(path);
+        if (!fs::exists(status)) return {};
+        if (!fs::is_regular_file(status) || fs::file_size(path) > 64 * 1024)
+            throw std::runtime_error("Expected a regular map pricing file no larger than 64 KB");
+        const auto settings = read(path);
+        if (settings["version"].value_exact<int64_t>().value_or(0) != 1)
+            throw std::runtime_error("Unsupported map pricing version");
+        if (settings.contains("tuning") && !settings["tuning"].is_table())
+            throw std::runtime_error("Invalid map [tuning] table");
+        return {read_price_fields(settings, path, warnings), true};
+    } catch (const std::exception& error) {
+        warnings.push_back(path.u8string() + ": " + error.what());
+        return {{}, false};
+    }
+}
+
+void save_map_pricing(const fs::path& path, const PriceOverrides& values) {
+    for (size_t i = 0; i < price_fields.size(); ++i)
+        if (values[i] && !valid_price_control(i, *values[i]))
+            throw std::runtime_error("Invalid price tuning value for " + std::string(price_fields[i].label));
+    if (path.empty() || !fs::is_directory(path.parent_path()))
+        throw std::runtime_error("Open a saved local site before editing prices");
+    const auto status = fs::symlink_status(path);
+    if (fs::exists(status) && !fs::is_regular_file(status))
+        throw std::runtime_error("The map pricing file is not a regular file");
+    auto temp = path;
+    temp += ".tmp-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
+    try {
+        std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
+        stream.exceptions(std::ios::badbit | std::ios::failbit);
+        stream.imbue(std::locale::classic());
+        stream << "version = 1\n\n[tuning]\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
+        for (size_t i = 0; i < price_fields.size(); ++i)
+            if (values[i]) stream << price_fields[i].key << " = " << *values[i] << '\n';
+        stream.close();
+        fs::rename(temp, path);
+    } catch (...) {
+        std::error_code error;
+        fs::remove(temp, error);
+        throw;
+    }
 }
 
 static toml::node_view<const toml::node> blade_face(const toml::table& item) {
@@ -123,7 +256,13 @@ static constexpr double crawler_blade_width = 4.08;
 static constexpr double articulated_hauler_volume = ((0.70 + 1.30) * (1.28 - 0.65) +
     2 * 1.30 * (1.56 - 1.28) + 1.30 * 1.02) * (7.55 - 2.77);
 
-static double engine_multiplier(const toml::table& item, std::string_view category) {
+static double weighted_ratio(double ratio, double weight) {
+    if (weight == 0) return 1;
+    if (weight == 1) return ratio;
+    return std::max(0.0, 1 + weight * (ratio - 1));
+}
+
+static double engine_multiplier(const toml::table& item, std::string_view category, const PriceTuning& tuning) {
     // The dozer formula already has a separate engine contribution.
     if (category == "dozer") return 1;
 
@@ -131,7 +270,8 @@ static double engine_multiplier(const toml::table& item, std::string_view catego
     if (road) {
         // Road drives declare peak torque in lieu of engine power.
         const double torque = road["engine_torque"] ? positive_number(road["engine_torque"]) : 800;
-        return torque > 0 ? 0.88 + 0.12 * std::sqrt(torque / pickup_torque) : 1;
+        return torque > 0 ? 0.88 + 0.12 * weighted_ratio(std::sqrt(torque / pickup_torque),
+                                                       tuning.value(PriceControl::road_torque)) : 1;
     }
     const double power = positive_number(item["engine"][0]["power"]);
     if (power <= 0) return 1;
@@ -140,7 +280,7 @@ static double engine_multiplier(const toml::table& item, std::string_view catego
     if (category == "loader") reference = loader_power;
     if (category == "hauler") reference = hauler_power;
     if (category == "excavator") reference = excavator_power;
-    return 0.88 + 0.12 * std::sqrt(power / reference);
+    return 0.88 + 0.12 * weighted_ratio(std::sqrt(power / reference), tuning.value(PriceControl::engine_power));
 }
 
 static int gear_count(toml::node_view<const toml::node> ratios, bool reverse = false) {
@@ -172,12 +312,12 @@ static int hydrostatic_ranges(const toml::table& item) {
     return 0;
 }
 
-static double transmission_multiplier(const toml::table& item, std::string_view category) {
+static double transmission_multiplier(const toml::table& item, std::string_view category, const PriceTuning& tuning) {
     if (item["hydrostatic_drive"][0]) {
         const int ranges = hydrostatic_ranges(item);
         // The stock excavator uses two ranges. The crawler uses three.
         const int baseline = category == "excavator" ? 2 : 3;
-        return ranges > 0 ? 1 + 0.015 * (ranges - baseline) : 1;
+        return ranges > 0 ? 1 + 0.015 * (ranges - baseline) * tuning.value(PriceControl::hydrostatic_ranges) : 1;
     }
 
     const auto road = item["road_drive"][0];
@@ -185,11 +325,11 @@ static double transmission_multiplier(const toml::table& item, std::string_view 
     if (!drive) return 1;
     const int forward = gear_count(drive["gear_ratios"]);
     const int baseline = road ? 3 : 4;
-    double multiplier = forward > 0 ? 1 + 0.02 * (forward - baseline) : 1;
+    double multiplier = forward > 0 ? 1 + 0.02 * (forward - baseline) * tuning.value(PriceControl::forward_gears) : 1;
     // The road drive only uses the first reverse ratio.
     if (!road) {
         const int reverse = gear_count(drive["reverse_ratios"], true);
-        if (reverse > 0) multiplier += 0.01 * (reverse - 1);
+        if (reverse > 0) multiplier += 0.01 * (reverse - 1) * tuning.value(PriceControl::reverse_gears);
     }
     return multiplier;
 }
@@ -206,7 +346,7 @@ static double body_mass(const toml::table& item) {
     return total;
 }
 
-static double dozer_price_multiplier(const toml::table& item) {
+static double dozer_price_multiplier(const toml::table& item, const PriceTuning& tuning) {
     // Reference measurements from the official crawler dozer example.
     constexpr double reference_area = crawler_blade_width * 1.263;
     constexpr double reference_mass = 19170;
@@ -224,7 +364,10 @@ static double dozer_price_multiplier(const toml::table& item) {
     const double rimpull_ratio = rimpull > 0 ? rimpull / reference_rimpull : 1;
     // Power and stall force share one contribution. Missing measurements keep
     // their share at the reference, while known differences still affect price.
-    return 0.25 + 0.30 * area_ratio + 0.25 * mass_ratio + 0.10 * power_ratio + 0.10 * rimpull_ratio;
+    return 0.25 + 0.30 * weighted_ratio(area_ratio, tuning.value(PriceControl::blade_area)) +
+        0.25 * weighted_ratio(mass_ratio, tuning.value(PriceControl::machine_mass)) +
+        0.10 * weighted_ratio(power_ratio, tuning.value(PriceControl::engine_power)) +
+        0.10 * weighted_ratio(rimpull_ratio, tuning.value(PriceControl::track_push));
 }
 
 static double plated_bucket_depth(const toml::array& shapes) {
@@ -344,14 +487,18 @@ static double tool_width(const toml::table& item) {
     return std::isfinite(left) && std::isfinite(right) ? right - left : 0;
 }
 
-static double attachment_multiplier(const toml::table& item, bool bucket, std::string& basis) {
+static double attachment_multiplier(const toml::table& item, bool bucket, std::string& basis,
+                                    const PriceTuning& tuning) {
     // Stock large loader bucket and pallet forks, including the forks' two tines.
     const double mass = body_mass(item);
     const bool has_mass = mass > 0 && std::isfinite(mass);
-    const double mass_scale = has_mass ? std::sqrt(mass / (bucket ? 1670 : 550)) : 1;
+    const double mass_scale = has_mass ? weighted_ratio(std::sqrt(mass / (bucket ? 1670 : 550)),
+                                                        tuning.value(PriceControl::tool_mass)) : 1;
     const double size = bucket ? estimated_bucket_capacity(item) : tool_width(item);
     if (size > 0 && std::isfinite(size)) {
-        const double size_scale = std::pow(size / (bucket ? large_loader_bucket_volume : 1.9), bucket ? 0.75 : 0.5);
+        const double size_scale = weighted_ratio(
+            std::pow(size / (bucket ? large_loader_bucket_volume : 1.9), bucket ? 0.75 : 0.5),
+            tuning.value(bucket ? PriceControl::bucket_size : PriceControl::tool_width));
         basis += bucket ? " (estimated capacity" : " (working width";
         basis += has_mass ? " and mass)" : ")";
         if (!has_mass) return 0.2 + 0.8 * size_scale;
@@ -449,11 +596,6 @@ std::map<std::string, VehicleMeasurement, std::less<>> read_vehicle_measurements
     return measured;
 }
 
-static int scaled_price(int price, double multiplier) {
-    return static_cast<int>(std::clamp(std::round(price * multiplier), 1.0,
-                                       static_cast<double>(std::numeric_limits<int>::max())));
-}
-
 struct ModQuotes {
     std::string id;
     std::vector<Quote> quotes;
@@ -492,7 +634,8 @@ static toml::table read_manifest_prices(const std::string& text, const fs::path&
 }
 
 static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
-                          const toml::table& player_prices, std::vector<std::string>& warnings) {
+                          const toml::table& player_prices, const PriceTuning& tuning,
+                          std::vector<std::string>& warnings) {
     const auto manifest_path = folder / "mod.toml";
     std::ifstream input(manifest_path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open mod.toml");
@@ -549,14 +692,18 @@ static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
             if (std::isfinite(size) && size > 0) {
                 // Same measurements from the official articulated hauler example.
                 // Half the reference price covers the vehicle, half scales with its bed.
-                price = scaled_price(*price, 0.5 + 0.5 * size / articulated_hauler_volume);
+                const auto weight = tuning.value(PriceControl::cargo_space);
+                // Keep the legacy order of operations at weight 1.
+                const auto multiplier = weight == 1 ? 0.5 + 0.5 * size / articulated_hauler_volume :
+                    0.5 + 0.5 * weighted_ratio(size / articulated_hauler_volume, weight);
+                price = scale_price(*price, multiplier);
                 basis = "hauler (bed size)";
             }
         } else if (basis == "dozer") {
-            price = scaled_price(*price, dozer_price_multiplier(item));
+            price = scale_price(*price, dozer_price_multiplier(item, tuning));
             basis = "dozer (blade, mass, drive)";
         } else if (basis == "bucket" || basis == "attachment") {
-            price = scaled_price(*price, attachment_multiplier(item, kind == "bucket", basis));
+            price = scale_price(*price, attachment_multiplier(item, kind == "bucket", basis, tuning));
         } else if (basis == "loader" || basis == "excavator") {
             const double size = fitted_bucket_size(item, folder, *items);
             if (size > 0) {
@@ -564,40 +711,48 @@ static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
                 // are the stock bucket's width and profile bounds from data.pack.
                 const bool excavator = kind == "excavator";
                 const double factor = std::pow(size / (excavator ? excavator_bucket_envelope : loader_bucket_envelope), 0.75);
-                price = scaled_price(*price, excavator ? 0.5 + 0.5 * factor : factor);
+                const double weighted = weighted_ratio(factor, tuning.value(PriceControl::fitted_bucket));
+                price = scale_price(*price, excavator ? 0.5 + 0.5 * weighted : weighted);
                 basis += " (bucket size)";
             }
         }
         if (!fixed_price && item["seat"]) {
-            const double drivetrain = engine_multiplier(item, kind) * transmission_multiplier(item, kind);
+            const double drivetrain = engine_multiplier(item, kind, tuning) * transmission_multiplier(item, kind, tuning);
             if (drivetrain != 1) {
-                price = scaled_price(*price, drivetrain);
+                price = scale_price(*price, drivetrain);
                 basis += " + drivetrain";
             }
         }
         auto name = item["name"].value_or(id);
         auto group = vehicle_category(kind, name);
-        quotes.push_back({mod, id, std::move(name), basis, std::move(group), *price});
+        quotes.push_back({mod, id, std::move(name), basis, std::move(group),
+                          fixed_price ? *price : automatic_price(*price, tuning)});
     }
     return {std::move(mod), std::move(quotes)};
 }
 
-Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const fs::path& player_price_file) {
+Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const fs::path& player_price_file,
+             const PriceTuning& tuning) {
     Catalog result;
+    result.tuning = tuning;
     const auto settings = read(prices);
     const auto player_prices = read_optional(player_price_file, result.warnings);
-    for (auto section : {"prices", "vanilla"}) {
-        auto table = settings[section].as_table();
-        if (!table) continue;
+    if (const auto* table = settings["prices"].as_table()) {
         for (auto& [key, value] : *table) {
             auto price = value.value<int>();
-            if (price && *price > 0) {
-                auto name = std::string(key.str());
-                if (std::string_view(section) == "vanilla") name = "vanilla/" + name;
-                result.prices.emplace(std::move(name), *price);
-            }
+            if (price && *price > 0) result.prices.emplace(key.str(), *price);
         }
     }
+    const auto add_stock_prices = [&](const toml::table& data, const char* source) {
+        if (const auto* table = data["vanilla"].as_table())
+            for (const auto& [id, value] : *table) {
+                const auto key = "vanilla/" + std::string(id.str());
+                if (const auto price = exact_price(toml::node_view{value}, source, key, result.warnings))
+                    result.prices.insert_or_assign(key, *price);
+            }
+    };
+    add_stock_prices(settings, "Packaged prices.toml");
+    add_stock_prices(player_prices, "Player prices.toml");
     std::map<std::pair<std::string, std::string>, std::vector<Quote>> candidates;
     std::set<fs::path> scanned;
     std::set<std::string> earlier_mods;
@@ -611,7 +766,7 @@ Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const f
                 // definition once when both paths reach the same directory.
                 if (!scanned.insert(fs::canonical(folder.path())).second) continue;
                 std::vector<std::string> mod_warnings;
-                auto mod = read_mod(folder.path(), settings, player_prices, mod_warnings);
+                auto mod = read_mod(folder.path(), settings, player_prices, tuning, mod_warnings);
                 if (mod.id.empty() || earlier_mods.count(mod.id)) continue;
                 result.warnings.insert(result.warnings.end(), std::make_move_iterator(mod_warnings.begin()),
                                        std::make_move_iterator(mod_warnings.end()));
