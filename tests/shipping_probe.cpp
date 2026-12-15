@@ -1,6 +1,7 @@
 #include <modloader.h>
 #include "../catalog.hpp"
 #include "../package/paid_vehicles/paid_vehicles_api.h"
+#include "../framework/cash_control_api.h"
 
 #include <cassert>
 #include <cstdarg>
@@ -102,6 +103,15 @@ void check_export(HMODULE module) {
     assert(access->set_access(0, "dozer", PV_VEHICLE_ACCESS_FORCE_ALLOW) == PV_VEHICLE_ACCESS_UNAVAILABLE);
 }
 
+void check_cash_export(HMODULE module) {
+    const auto get = reinterpret_cast<CCGetCashApiFn>(GetProcAddress(module, "CCGetCashApi"));
+    assert(get && !get(2));
+    const auto* cash = get(CC_CASH_API_V1);
+    double* balance = nullptr;
+    assert(cash && cash->size == sizeof(CCCashApi) && cash->version == CC_CASH_API_V1);
+    assert(cash->balance_slot(0, &balance) == CC_CASH_UNMANAGED && !balance);
+}
+
 void reset() {
     chain.clear();
     registrations.clear();
@@ -111,7 +121,7 @@ void reset() {
 
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    assert(argc == 3 || argc == 6);
+    assert(argc == 3 || argc == 4 || argc == 6);
     const auto exe = CreateFileW(argv[1], GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(exe != INVALID_HANDLE_VALUE);
@@ -150,7 +160,7 @@ int wmain(int argc, wchar_t** argv) {
     write_fixture(config, "directory blocked by fixture file");
     auto paid = load(argv[2]);
     check_export(paid);
-    assert(registrations["paid_vehicles"] == 28 && tuning_creation_warnings == 1);
+    assert(registrations["paid_vehicles"] == 32 && tuning_creation_warnings == 1);
     assert(resolve_price_tuning(read_global_pricing(tuning, warnings)).values == defaults.values);
     assert(read_fixture(config) == "directory blocked by fixture file");
     assert(FreeLibrary(paid));
@@ -160,7 +170,11 @@ int wmain(int argc, wchar_t** argv) {
     warnings.clear();
     paid = load(argv[2]);
     check_export(paid);
-    assert(registrations["paid_vehicles"] == 28 && subscriptions["paid_vehicles"] == 1);
+    assert(registrations["paid_vehicles"] == 32 && subscriptions["paid_vehicles"] == 1);
+    assert(chain.at(0x9091DF).target == 0xF5D1B0);
+    assert(chain.at(0x9095B1).target == 0xB0FCE0);
+    for (const uint32_t deferred : {0x8EB689, 0x1296867, 0x128552A, 0x1285E1D,
+                                    0x1297E3F, 0x1281D03, 0x12824D0}) assert(!chain.count(deferred));
     for (const uint32_t entry : {0x11FC757, 0x11FC77B, 0x907445, 0x9075CE, 0x9075DB, 0x9071F0, 0x9074B0,
                                  0x907587, 0x1161A9C}) assert(chain.count(entry));
     assert(chain.at(0x1160206).target == 0xCEC800 && !chain.count(0x12F490C));
@@ -179,21 +193,21 @@ int wmain(int argc, wchar_t** argv) {
     reset();
     api.engine = 0;
     paid = load(argv[2]);
-    assert(registrations["paid_vehicles"] == 29 && subscriptions.empty() && chain.count(0x9121F6));
+    assert(registrations["paid_vehicles"] == 33 && subscriptions.empty() && chain.count(0x9121F6));
     assert(FreeLibrary(paid));
 
     reset();
     api.engine = 1;
     setting_disabled = "vehicles shop";
     paid = load(argv[2]);
-    assert(registrations["paid_vehicles"] == 16 && !chain.count(0x91C1C5) && !chain.count(0x1160206));
+    assert(registrations["paid_vehicles"] == 18 && !chain.count(0x91C1C5) && !chain.count(0x1160206));
     assert(FreeLibrary(paid));
     setting_disabled = {};
 
     reset();
     setting_disabled = "vehicle ownership";
     paid = load(argv[2]);
-    assert(registrations["paid_vehicles"] == 24 && !chain.count(0x1160206));
+    assert(registrations["paid_vehicles"] == 28 && !chain.count(0x1160206));
     assert(FreeLibrary(paid));
     setting_disabled = {};
 
@@ -216,6 +230,32 @@ int wmain(int argc, wchar_t** argv) {
     assert(chain.empty() && subscriptions.empty() && !fs::exists(tuning));
     assert(FreeLibrary(paid));
 
+    if (argc == 4) {
+        reset();
+        api.game_id = "25c710534b58";
+        const auto standalone = load(argv[3]);
+        check_cash_export(standalone);
+        assert(registrations["cash_control"] == 9 && !registrations.count("paid_vehicles") && !chain.count(0x1297E3F));
+        assert(chain.count(0xACA8CF) && chain.count(0xAAE0B2) && chain.count(0x98C739));
+        assert(FreeLibrary(standalone));
+
+        for (const bool cash_first : {false, true}) {
+            reset();
+            const auto first = load(cash_first ? argv[3] : argv[2]);
+            const auto second = load(cash_first ? argv[2] : argv[3]);
+            check_cash_export(cash_first ? first : second);
+            const auto vehicles = cash_first ? second : first;
+            check_export(vehicles);
+            assert(GetProcAddress(vehicles, "PVGetCashGroup"));
+            assert(registrations["cash_control"] == 9 && registrations["paid_vehicles"] == 32);
+            assert(chain.count(0x909591) && chain.count(0x846CA5));
+            assert(chain.at(0x930614).target == 0x909040 && chain.at(0x9091DF).target == 0xF5D1B0);
+            assert(FreeLibrary(second));
+            assert(FreeLibrary(first));
+        }
+        std::puts("Cash Control registered standalone and alongside Paid Vehicles in both load orders.");
+    }
+
     if (argc == 6) {
         reset();
         api.game_id = "25c710534b58";
@@ -224,10 +264,10 @@ int wmain(int argc, wchar_t** argv) {
         const auto gravel = load(argv[5]);
         assert(registrations["dynamic_missions"] == 19 && registrations["land_ownership"] == 16);
         assert(registrations["gravel_inbound"] > 10);
-        for (const uint32_t shared : {0x930614, 0xF71224, 0x1090DCA, 0x10914A3, 0x91C1C5})
+        for (const uint32_t shared : {0x930614, 0xF71224, 0x1090DCA, 0x10914A3, 0x91C1C5, 0x9095B1})
             assert(chain.count(shared) && chain.at(shared).newest != game + chain.at(shared).target);
         paid = load(argv[2]);
-        assert(registrations["paid_vehicles"] == 28 && subscriptions["paid_vehicles"] == 1);
+        assert(registrations["paid_vehicles"] == 32 && subscriptions["paid_vehicles"] == 1);
         check_export(paid);
         assert(FreeLibrary(paid));
         assert(FreeLibrary(gravel));
@@ -238,7 +278,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto parcels_after = load(argv[4]);
         const auto missions_after = load(argv[3]);
         const auto gravel_after = load(argv[5]);
-        assert(registrations["paid_vehicles"] == 28 && registrations["dynamic_missions"] == 19 &&
+        assert(registrations["paid_vehicles"] == 32 && registrations["dynamic_missions"] == 19 &&
                registrations["land_ownership"] == 16);
         assert(chain.count(0xAAE08E) && chain.count(0xAAE0B2) && chain.count(0x98E929));
         assert(registrations["gravel_inbound"] > 10 && chain.count(0x91C1C5) && !chain.count(0x12F490C));

@@ -33,9 +33,15 @@ struct NativeOrder {
     Key item;
     uint8_t item_storage[16];
     Key option;
+    uint8_t option_storage[16];
+    uint32_t order_flags;
+    uint16_t station_flags;
 };
 
 static_assert(offsetof(NativeOrder, option) == 0x20);
+static_assert(offsetof(NativeOrder, order_flags) == 0x40);
+static_assert(offsetof(NativeOrder, station_flags) == 0x44);
+static_assert(sizeof(NativeOrder) == 0x48);
 
 using Visibility = bool (*)(const VisibilityKey*);
 using Order = void (*)(uintptr_t, const NativeOrder*);
@@ -92,12 +98,26 @@ int draw_dispatch(uintptr_t ui, uintptr_t site, uintptr_t board, uint8_t mode) {
 void authorize_station_order(uintptr_t site, const NativeOrder* request) {
     const bool paid = ownership_active(site);
     const Key* locked = nullptr;
-    if (dispatch_locked(site, request->item)) locked = &request->item;
-    else if (paid && dispatch_locked(site, request->option)) locked = &request->option;
+    if (dispatch_locked(site, request->item)) {
+        locked = &request->item;
+    } else if (paid && dispatch_locked(site, request->option)) {
+        const auto& item = request->item;
+        const auto& option = request->option;
+        if (item.name && item.length && item.length <= framework::station_item_id_limit &&
+            station_equipment_kind({item.name, item.length}) == EquipmentKind::vehicle &&
+            station_equipment_kind({option.name, option.length}) == EquipmentKind::attachment) {
+            // The native order processor skips fitting when its option key is empty.
+            const NativeOrder without_attachment{item, {}, {"", 0}, {}, request->order_flags, request->station_flags};
+            reinterpret_cast<Order>(original_order)(site, &without_attachment);
+            if (loader->Toast) loader->Toast("Vehicle ordered without the attachment. Buy it in the Shop to fit it.");
+            return;
+        }
+        locked = &option;
+    }
     if (locked) {
         framework::log(LogLevel::info, "station", "Blocked order for %.*s (%s)",
                        static_cast<int>(locked->length), locked->name, paid ? "unowned" : "preview");
-        loader->Toast(paid ? "Buy this equipment in the Shop first."
+        if (loader->Toast) loader->Toast(paid ? "Buy this equipment in the Shop first."
                                              : "Paid Vehicles preview: this vehicle is outside the test fleet.");
         return;
     }

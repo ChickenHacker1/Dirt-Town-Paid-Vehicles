@@ -85,7 +85,8 @@ void verify_tuning(const fs::path& directory) {
     add("author_vehicle", "[[seat]]\n");
     write(pack / "mod.toml", manifest);
 
-    const auto priced = [&](const PriceTuning& tuning) { return scan({root}, defaults, personal, tuning); };
+    const EquipmentPricing definitions({root}, defaults, personal);
+    const auto priced = [&](const PriceTuning& tuning) { return definitions.quote(tuning); };
     const auto baseline = priced({});
     assert(baseline.warnings.empty());
     assert(quote_price(baseline, "digging") == 19142);
@@ -148,19 +149,40 @@ void verify_tuning(const fs::path& directory) {
     assert(prices.at("unmeasured_mod") == 22500 && prices.at("fitted") == 42426);
     assert(prices.at("personal_vehicle") == 2543 && !prices.count("pipe"));
 
+    EquipmentPriceRules rules;
+    rules.exact = {{"personal_vehicle", 900}, {"unmeasured_mod", 3200}};
+    const auto career_offers = [&] {
+        std::map<std::string, int> values;
+        for (const auto& offer : shop_offers({rows, std::size(rows)}, 5, definitions.quote(tuning, rules)))
+            values.emplace(offer.id, offer.price);
+        return values;
+    };
+    auto career = career_offers();
+    assert(career.at("personal_vehicle") == 900 && career.at("truck") == 37001);
+    assert(career.at("unmeasured_mod") == 3200);
+    rules.honor_external = false;
+    career = career_offers();
+    assert(career.at("personal_vehicle") == 900 && career.at("truck") == 42000);
+    rules.exact.erase("personal_vehicle");
+    assert(career_offers().at("personal_vehicle") == 15000);
+    const auto generated = definitions.quote(tuning, rules);
+    assert(quote_price(generated, "fixed_vehicle") == 15000 && quote_price(generated, "author_vehicle") == 15000);
+
     std::vector<std::string> warnings;
     const auto weight = [](PriceControl control) { return static_cast<size_t>(control); };
     assert(resolve_price_tuning(read_global_pricing(global_file, warnings)).values == PriceTuning{}.values);
     auto map = read_map_pricing(persisted, warnings);
-    assert(map.editable && warnings.empty() && map.fields == PriceOverrides{});
+    assert(map.editable && warnings.empty() && map.fields == PriceOverrides{} && !map.map_only_ownership);
+    assert(map.equipment.honor_external && map.equipment.exact.empty());
     write(global_file, "[tuning]\nscale = 1.5\nengine_power = 2\ncargo_space = 2\n");
     const auto old_global = read_global_pricing(global_file, warnings);
     assert(old_global.mode == PricingMode::map_first_global && warnings.empty());
     map.fields[weight(PriceControl::scale)] = 2;
     map.fields[weight(PriceControl::cargo_space)] = 0;
-    save_map_pricing(persisted, map.fields);
+    map.equipment = rules;
+    save_map_pricing(persisted, map);
     auto saved = read_map_pricing(persisted, warnings);
-    assert(saved.editable && saved.fields == map.fields && !saved.fields[weight(PriceControl::engine_power)]);
+    assert(saved == map && saved.editable && !saved.fields[weight(PriceControl::engine_power)]);
     auto combined = resolve_price_tuning(old_global, saved.fields);
     assert(combined.value(PriceControl::scale) == 2 && combined.value(PriceControl::cargo_space) == 0);
     assert(combined.value(PriceControl::engine_power) == 2);
@@ -179,12 +201,12 @@ void verify_tuning(const fs::path& directory) {
 
     map.fields[weight(PriceControl::scale)] = -1;
     try {
-        save_map_pricing(persisted, map.fields);
+        save_map_pricing(persisted, map);
         assert(false);
     } catch (const std::runtime_error&) {}
     assert(read_map_pricing(persisted, warnings).fields == saved.fields);
     map.fields[weight(PriceControl::scale)] = 0.123456789;
-    save_map_pricing(persisted, map.fields);
+    save_map_pricing(persisted, map);
     assert(read_map_pricing(persisted, warnings).fields == map.fields && warnings.empty());
 
     write(persisted, "version = 1\nmode = 'global only'\n[tuning]\nscale = nan\nengine_power = 2\n"
@@ -200,6 +222,11 @@ void verify_tuning(const fs::path& directory) {
     assert(combined.value(PriceControl::track_push) == 0 && combined.value(PriceControl::engine_power) == 2);
     assert(combined.value(PriceControl::scale) == 1.5 && combined.value(PriceControl::forward_gears) == 2 &&
            combined.value(PriceControl::hydrostatic_ranges) == 1);
+    warnings.clear();
+    write(persisted, "version = 1\n[equipment_prices]\ntruck = 9000\nloader = 0\n'broken/id' = 100\n");
+    const auto prices_from_file = read_map_pricing(persisted, warnings);
+    assert(prices_from_file.editable && prices_from_file.equipment.price("truck") == 9000);
+    assert(prices_from_file.equipment.exact.size() == 1 && warnings.size() == 2);
     write(persisted, "version = 2\n[tuning]\nscale = 4\n");
     assert(!read_map_pricing(persisted, warnings).editable);
     write(global_file, "mode = 'unrecognized'\n[tuning]\nscale = 1.5\n");

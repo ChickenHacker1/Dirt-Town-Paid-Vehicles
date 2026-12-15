@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "catalog.hpp"
+#include "framework/station_catalog.hpp"
 #include "vendor/toml.hpp"
 #include <algorithm>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <system_error>
 
 namespace fs = std::filesystem;
+static constexpr std::uintmax_t max_map_pricing_bytes = 1024 * 1024;
 
 static toml::table read(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
@@ -31,6 +33,40 @@ static toml::table read_optional(const fs::path& path, std::vector<std::string>&
     } catch (const std::exception& e) {
         warnings.push_back(path.u8string() + ": " + e.what());
     }
+    return {};
+}
+
+std::vector<AuthoredStarter> read_authored_starters(const fs::path& map) {
+    const auto definition = read(map);
+    const auto* recipe = definition["recipe"].as_array();
+    if (!recipe) return {};
+    std::map<std::string, std::string, std::less<>> starters;
+    for (const auto& operation : *recipe) {
+        const auto* row = operation.as_table();
+        if (!row) continue;
+        const auto tool = (*row)["tool"].value_or<std::string_view>("");
+        const auto machine = (*row)["machine"].value_or<std::string_view>("");
+        if (!framework::valid_station_item_id(machine)) continue;
+        if (tool == "spawn" && (*row)["own"].value_or<std::string_view>("") == "owned") {
+            starters.insert_or_assign(std::string(machine), (*row)["attachment"].value_or<std::string>(""));
+        } else if (tool == "spawn_delete" || tool == "spawn") {
+            const auto starter = starters.find(machine);
+            if (starter != starters.end()) starters.erase(starter);
+        }
+    }
+    std::vector<AuthoredStarter> result;
+    result.reserve(starters.size());
+    for (auto& [machine, attachment] : starters) result.push_back({machine, std::move(attachment)});
+    return result;
+}
+
+static std::optional<int> exact_price(toml::node_view<const toml::node> value, std::string_view source,
+                                      const std::string& key, std::vector<std::string>& warnings) {
+    if (!value) return {};
+    if (const auto number = value.value_exact<int64_t>();
+        number && *number > 0 && *number <= std::numeric_limits<int>::max())
+        return static_cast<int>(*number);
+    warnings.push_back(std::string(source) + ": invalid price for " + key + " (expected a positive integer)");
     return {};
 }
 
@@ -121,24 +157,59 @@ MapPricing read_map_pricing(const fs::path& path, std::vector<std::string>& warn
     try {
         const auto status = fs::symlink_status(path);
         if (!fs::exists(status)) return {};
-        if (!fs::is_regular_file(status) || fs::file_size(path) > 64 * 1024)
-            throw std::runtime_error("Expected a regular map pricing file no larger than 64 KB");
+        if (!fs::is_regular_file(status) || fs::file_size(path) > max_map_pricing_bytes)
+            throw std::runtime_error("Expected a regular map pricing file no larger than 1 MB");
         const auto settings = read(path);
         if (settings["version"].value_exact<int64_t>().value_or(0) != 1)
             throw std::runtime_error("Unsupported map pricing version");
         if (settings.contains("tuning") && !settings["tuning"].is_table())
             throw std::runtime_error("Invalid map [tuning] table");
-        return {read_price_fields(settings, path, warnings), true};
+        const auto ownership = settings["map_only_ownership"];
+        if (ownership && !ownership.is_boolean())
+            throw std::runtime_error("map_only_ownership must be true or false");
+        const auto external = settings["honor_external_prices"];
+        if (external && !external.is_boolean())
+            throw std::runtime_error("honor_external_prices must be true or false");
+
+        MapPricing result{read_price_fields(settings, path, warnings), true, ownership.value_or(false)};
+        if (const auto group = settings["ownership_group"]) {
+            const auto id = group.value_exact<std::string>();
+            if (!id || !valid_ownership_group(*id) || !result.map_only_ownership)
+                throw std::runtime_error("Invalid ownership_group for map-only ownership");
+            result.ownership_group = *id;
+        }
+        result.equipment.honor_external = external.value_or(true);
+        const auto* prices = settings["equipment_prices"].as_table();
+        if (!prices && settings.contains("equipment_prices")) throw std::runtime_error("Invalid [equipment_prices] table");
+        if (prices) {
+            for (const auto& [id, value] : *prices) {
+                const std::string key(id.str());
+                if (!framework::valid_station_item_id(key)) {
+                    warnings.push_back(path.u8string() + ": invalid catalog item ID " + key);
+                    continue;
+                }
+                if (const auto price = exact_price(toml::node_view{value}, path.u8string(), key, warnings))
+                    result.equipment.exact.emplace(key, *price);
+            }
+        }
+        return result;
     } catch (const std::exception& error) {
         warnings.push_back(path.u8string() + ": " + error.what());
         return {{}, false};
     }
 }
 
-void save_map_pricing(const fs::path& path, const PriceOverrides& values) {
+void save_map_pricing(const fs::path& path, const MapPricing& pricing) {
+    if (!pricing.ownership_group.empty() &&
+        (!pricing.map_only_ownership || !valid_ownership_group(pricing.ownership_group)))
+        throw std::runtime_error("Invalid ownership group");
+    const auto& values = pricing.fields;
     for (size_t i = 0; i < price_fields.size(); ++i)
         if (values[i] && !valid_price_control(i, *values[i]))
             throw std::runtime_error("Invalid price tuning value for " + std::string(price_fields[i].label));
+    for (const auto& [id, price] : pricing.equipment.exact)
+        if (!framework::valid_station_item_id(id) || price <= 0)
+            throw std::runtime_error("Invalid map price for " + id);
     if (path.empty() || !fs::is_directory(path.parent_path()))
         throw std::runtime_error("Open a saved local site before editing prices");
     const auto status = fs::symlink_status(path);
@@ -150,10 +221,19 @@ void save_map_pricing(const fs::path& path, const PriceOverrides& values) {
         std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
         stream.exceptions(std::ios::badbit | std::ios::failbit);
         stream.imbue(std::locale::classic());
-        stream << "version = 1\n\n[tuning]\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
+        stream << "version = 1\n";
+        if (pricing.map_only_ownership) stream << "map_only_ownership = true\n";
+        if (!pricing.ownership_group.empty()) stream << "ownership_group = \"" << pricing.ownership_group << "\"\n";
+        if (!pricing.equipment.honor_external) stream << "honor_external_prices = false\n";
+        stream << "\n[tuning]\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
         for (size_t i = 0; i < price_fields.size(); ++i)
             if (values[i]) stream << price_fields[i].key << " = " << *values[i] << '\n';
+        if (!pricing.equipment.exact.empty()) {
+            stream << "\n[equipment_prices]\n";
+            for (const auto& [id, price] : pricing.equipment.exact) stream << id << " = " << price << '\n';
+        }
         stream.close();
+        if (fs::file_size(temp) > max_map_pricing_bytes) throw std::runtime_error("Map pricing exceeds 1 MB");
         fs::rename(temp, path);
     } catch (...) {
         std::error_code error;
@@ -596,20 +676,24 @@ std::map<std::string, VehicleMeasurement, std::less<>> read_vehicle_measurements
     return measured;
 }
 
-struct ModQuotes {
-    std::string id;
-    std::vector<Quote> quotes;
+struct ItemPricing {
+    std::string mod, id, name, kind, external_basis;
+    int baseline;
+    std::optional<int> reference_price, external_price;
+    double fitted_size;
+    toml::table item;
 };
 
-static std::optional<int> exact_price(toml::node_view<const toml::node> value, std::string_view source,
-                                      const std::string& key, std::vector<std::string>& warnings) {
-    if (!value) return {};
-    if (const auto number = value.value_exact<int64_t>();
-        number && *number > 0 && *number <= std::numeric_limits<int>::max())
-        return static_cast<int>(*number);
-    warnings.push_back(std::string(source) + ": invalid price for " + key + " (expected a positive integer)");
-    return {};
-}
+struct ModPricing {
+    std::string id;
+    std::vector<ItemPricing> items;
+};
+
+struct EquipmentPricing::Definitions {
+    std::map<std::string, int> prices;
+    std::vector<std::string> warnings;
+    std::vector<ItemPricing> items;
+};
 
 static toml::table read_manifest_prices(const std::string& text, const fs::path& path,
                                         std::vector<std::string>& warnings) {
@@ -633,9 +717,8 @@ static toml::table read_manifest_prices(const std::string& text, const fs::path&
     }
 }
 
-static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
-                          const toml::table& player_prices, const PriceTuning& tuning,
-                          std::vector<std::string>& warnings) {
+static ModPricing read_mod(const fs::path& folder, const toml::table& settings,
+                           const toml::table& player_prices, std::vector<std::string>& warnings) {
     const auto manifest_path = folder / "mod.toml";
     std::ifstream input(manifest_path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open mod.toml");
@@ -648,7 +731,7 @@ static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
     const auto sidecar_path = folder / "paid-vehicles.toml";
     const auto sidecar = read_optional(sidecar_path, warnings);
     const auto manifest_prices = read_manifest_prices(manifest_text, manifest_path, warnings);
-    std::vector<Quote> quotes;
+    std::vector<ItemPricing> equipment;
     for (auto& row : *items) {
         auto entry = toml::node_view{row};
         auto id = entry["id"].value_or(std::string{});
@@ -656,85 +739,99 @@ static ModQuotes read_mod(const fs::path& folder, const toml::table& settings,
         auto item = read(folder / item_file(entry));
         if (!item.contains("seat") && !item.contains("hooks")) continue;
         auto kind = category(item);
-        auto basis = kind;
+        std::string external_basis;
         const auto price_key = mod + "/" + id;
         auto fixed_price = exact_price(player_prices["overrides"][mod][id], "Player prices.toml", price_key, warnings);
         if (!fixed_price)
             fixed_price = exact_price(settings["overrides"][mod][id], "Packaged prices.toml", price_key, warnings);
         if (fixed_price) {
-            basis = "player override";
+            external_basis = "player override";
         } else {
             fixed_price = exact_price(sidecar["prices"][id], sidecar_path.u8string(), price_key, warnings);
             if (!fixed_price) fixed_price = exact_price(manifest_prices[id], manifest_path.u8string(), price_key, warnings);
-            if (fixed_price) basis = "author price";
+            if (fixed_price) external_basis = "author price";
         }
 
         auto price = settings["prices"][kind].value<int>();
         if (!price && kind == "bucket") price = 4500;
         if (!price && kind == "attachment") price = 5000;
-        if (kind == "excavator") {
-            const auto vanilla_excavator = settings["vanilla"]["excavator"].value<int>();
-            if (vanilla_excavator && *vanilla_excavator > 0) price = vanilla_excavator;
-            else if (!price) price = 120000;
+        if (!price && kind == "excavator") price = 120000;
+        std::optional<int> reference_price;
+        if (kind == "excavator" || kind == "dozer" || kind == "loader") {
+            reference_price = settings["vanilla"][kind == "loader" ? "large_loader" : kind].value<int>();
+            if (reference_price && *reference_price <= 0) reference_price.reset();
         }
-        if (kind == "dozer") {
-            const auto vanilla_dozer = settings["vanilla"]["dozer"].value<int>();
-            if (vanilla_dozer && *vanilla_dozer > 0) price = vanilla_dozer;
-        }
-        if (kind == "loader") {
-            const auto vanilla_loader = settings["vanilla"]["large_loader"].value<int>();
-            if (vanilla_loader && *vanilla_loader > 0) price = vanilla_loader;
-        }
-        if (fixed_price) price = fixed_price;
-        if (!price || *price <= 0) throw std::runtime_error("Invalid price for " + id);
-        if (basis == "hauler") {
-            const double size = bed_size(item);
-            if (std::isfinite(size) && size > 0) {
-                // Same measurements from the official articulated hauler example.
-                // Half the reference price covers the vehicle, half scales with its bed.
-                const auto weight = tuning.value(PriceControl::cargo_space);
-                // Keep the legacy order of operations at weight 1.
-                const auto multiplier = weight == 1 ? 0.5 + 0.5 * size / articulated_hauler_volume :
-                    0.5 + 0.5 * weighted_ratio(size / articulated_hauler_volume, weight);
-                price = scale_price(*price, multiplier);
-                basis = "hauler (bed size)";
-            }
-        } else if (basis == "dozer") {
-            price = scale_price(*price, dozer_price_multiplier(item, tuning));
-            basis = "dozer (blade, mass, drive)";
-        } else if (basis == "bucket" || basis == "attachment") {
-            price = scale_price(*price, attachment_multiplier(item, kind == "bucket", basis, tuning));
-        } else if (basis == "loader" || basis == "excavator") {
-            const double size = fitted_bucket_size(item, folder, *items);
-            if (size > 0) {
-                // The loader numbers come from the kit. The excavator numbers
-                // are the stock bucket's width and profile bounds from data.pack.
-                const bool excavator = kind == "excavator";
-                const double factor = std::pow(size / (excavator ? excavator_bucket_envelope : loader_bucket_envelope), 0.75);
-                const double weighted = weighted_ratio(factor, tuning.value(PriceControl::fitted_bucket));
-                price = scale_price(*price, excavator ? 0.5 + 0.5 * weighted : weighted);
-                basis += " (bucket size)";
-            }
-        }
-        if (!fixed_price && item["seat"]) {
-            const double drivetrain = engine_multiplier(item, kind, tuning) * transmission_multiplier(item, kind, tuning);
-            if (drivetrain != 1) {
-                price = scale_price(*price, drivetrain);
-                basis += " + drivetrain";
+        if (!fixed_price && !reference_price && price.value_or(0) <= 0)
+            throw std::runtime_error("Invalid price for " + id);
+        double fitted = 0;
+        if (kind == "loader" || kind == "excavator") {
+            try {
+                fitted = fitted_bucket_size(item, folder, *items);
+            } catch (const std::exception&) {
+                if (!fixed_price) throw;
             }
         }
         auto name = item["name"].value_or(id);
-        auto group = vehicle_category(kind, name);
-        quotes.push_back({mod, id, std::move(name), basis, std::move(group),
-                          fixed_price ? *price : automatic_price(*price, tuning)});
+        equipment.push_back({mod, std::move(id), std::move(name), std::move(kind), std::move(external_basis),
+                             price.value_or(0), reference_price, fixed_price, fitted, std::move(item)});
     }
-    return {std::move(mod), std::move(quotes)};
+    return {std::move(mod), std::move(equipment)};
 }
 
-Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const fs::path& player_price_file,
-             const PriceTuning& tuning) {
-    Catalog result;
-    result.tuning = tuning;
+static std::optional<Quote> price_item(const ItemPricing& definition, const PriceTuning& tuning,
+                                       const EquipmentPriceRules& rules) {
+    const auto& item = definition.item;
+    const auto& kind = definition.kind;
+    const auto group = vehicle_category(kind, definition.name);
+    if (const auto price = rules.price(definition.id))
+        return Quote{definition.mod, definition.id, definition.name, "map price", group, *price};
+    if (rules.honor_external && definition.external_price)
+        return Quote{definition.mod, definition.id, definition.name, definition.external_basis, group, *definition.external_price};
+
+    std::string basis = kind;
+    int price = rules.honor_external ? definition.reference_price.value_or(definition.baseline) : definition.baseline;
+    if (price <= 0) return {};
+    if (basis == "hauler") {
+        const double size = bed_size(item);
+        if (std::isfinite(size) && size > 0) {
+            // Same measurements from the official articulated hauler example.
+            // Half the reference price covers the vehicle, half scales with its bed.
+            const auto weight = tuning.value(PriceControl::cargo_space);
+            // Keep the legacy order of operations at weight 1.
+            const auto multiplier = weight == 1 ? 0.5 + 0.5 * size / articulated_hauler_volume :
+                0.5 + 0.5 * weighted_ratio(size / articulated_hauler_volume, weight);
+            price = scale_price(price, multiplier);
+            basis = "hauler (bed size)";
+        }
+    } else if (basis == "dozer") {
+        price = scale_price(price, dozer_price_multiplier(item, tuning));
+        basis = "dozer (blade, mass, drive)";
+    } else if (basis == "bucket" || basis == "attachment") {
+        price = scale_price(price, attachment_multiplier(item, kind == "bucket", basis, tuning));
+    } else if (definition.fitted_size > 0) {
+        // The loader numbers come from the kit. The excavator numbers
+        // are the stock bucket's width and profile bounds from data.pack.
+        const bool excavator = kind == "excavator";
+        const double envelope = excavator ? excavator_bucket_envelope : loader_bucket_envelope;
+        const double factor = std::pow(definition.fitted_size / envelope, 0.75);
+        const double weighted = weighted_ratio(factor, tuning.value(PriceControl::fitted_bucket));
+        price = scale_price(price, excavator ? 0.5 + 0.5 * weighted : weighted);
+        basis += " (bucket size)";
+    }
+    if (item["seat"]) {
+        const double drivetrain = engine_multiplier(item, kind, tuning) * transmission_multiplier(item, kind, tuning);
+        if (drivetrain != 1) {
+            price = scale_price(price, drivetrain);
+            basis += " + drivetrain";
+        }
+    }
+    return Quote{definition.mod, definition.id, definition.name, std::move(basis), group, automatic_price(price, tuning)};
+}
+
+EquipmentPricing::EquipmentPricing(const std::vector<fs::path>& roots, const fs::path& prices,
+                                   const fs::path& player_price_file) {
+    auto definitions = std::make_shared<Definitions>();
+    auto& result = *definitions;
     const auto settings = read(prices);
     const auto player_prices = read_optional(player_price_file, result.warnings);
     if (const auto* table = settings["prices"].as_table()) {
@@ -753,7 +850,7 @@ Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const f
     };
     add_stock_prices(settings, "Packaged prices.toml");
     add_stock_prices(player_prices, "Player prices.toml");
-    std::map<std::pair<std::string, std::string>, std::vector<Quote>> candidates;
+    std::map<std::pair<std::string, std::string>, std::vector<ItemPricing>> candidates;
     std::set<fs::path> scanned;
     std::set<std::string> earlier_mods;
     for (auto& root : roots) {
@@ -766,13 +863,13 @@ Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const f
                 // definition once when both paths reach the same directory.
                 if (!scanned.insert(fs::canonical(folder.path())).second) continue;
                 std::vector<std::string> mod_warnings;
-                auto mod = read_mod(folder.path(), settings, player_prices, tuning, mod_warnings);
+                auto mod = read_mod(folder.path(), settings, player_prices, mod_warnings);
                 if (mod.id.empty() || earlier_mods.count(mod.id)) continue;
                 result.warnings.insert(result.warnings.end(), std::make_move_iterator(mod_warnings.begin()),
                                        std::make_move_iterator(mod_warnings.end()));
                 root_mods.insert(std::move(mod.id));
-                for (auto& quote : mod.quotes)
-                    candidates[{quote.mod, quote.item}].push_back(std::move(quote));
+                for (auto& item : mod.items)
+                    candidates[{item.mod, item.id}].push_back(std::move(item));
             } catch (const std::exception& e) {
                 result.warnings.push_back(folder.path().u8string() + ": " + e.what());
             }
@@ -781,8 +878,25 @@ Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const f
         earlier_mods.merge(root_mods);
     }
     for (auto& [id, matches] : candidates) {
-        if (matches.size() == 1) result.entries.push_back(std::move(matches.front()));
+        if (matches.size() == 1) result.items.push_back(std::move(matches.front()));
         else result.warnings.push_back("Ambiguous definition: " + id.first + "/" + id.second);
     }
+    definitions_ = std::move(definitions);
+}
+
+Catalog EquipmentPricing::quote(const PriceTuning& tuning, const EquipmentPriceRules& equipment) const {
+    Catalog result;
+    result.tuning = tuning;
+    result.prices = definitions_->prices;
+    result.warnings = definitions_->warnings;
+    result.equipment_prices = equipment;
+    result.entries.reserve(definitions_->items.size());
+    for (const auto& item : definitions_->items)
+        if (auto quote = price_item(item, tuning, equipment)) result.entries.push_back(std::move(*quote));
     return result;
+}
+
+Catalog scan(const std::vector<fs::path>& roots, const fs::path& prices, const fs::path& player_price_file,
+             const PriceTuning& tuning, const EquipmentPriceRules& equipment) {
+    return EquipmentPricing(roots, prices, player_price_file).quote(tuning, equipment);
 }

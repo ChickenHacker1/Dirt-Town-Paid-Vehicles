@@ -21,6 +21,8 @@
 namespace {
 namespace cleanup {
 using framework::LogLevel;
+using native_build::editor_mode_offset;
+using native_build::read_only_world_offset;
 using native_machines::models;
 using native_machines::roster;
 namespace gui = framework::gui;
@@ -33,11 +35,6 @@ constexpr char spawner_caption[] = "Paid Vehicles: Debug despawn all equipment";
 constexpr char review_host[] = "##paid_vehicle_cleanup_host";
 constexpr char review_popup[] = "##paid_vehicle_cleanup";
 constexpr std::string_view station_model = "forward_station";
-constexpr uintptr_t editor_mode_offset = 0x10240;
-constexpr uintptr_t read_only_world_offset = 0x15CAA;
-constexpr uintptr_t dispatch_pending_offset = 0x15488;
-constexpr uintptr_t dispatch_targets_offset = 0x154A0;
-constexpr uintptr_t dispatch_effect_offset = 0x154A8;
 constexpr uintptr_t tow_parent_offset = 0xFE8;
 constexpr uintptr_t excavator_payload_offset = 0x1A20;
 constexpr uintptr_t hitch_holder_virtual_offset = 0x50;
@@ -59,7 +56,8 @@ constexpr uint32_t detach_from_tug_rva = 0x1046BC0;
 constexpr uint32_t excavator_rva = 0xCB8F70;
 constexpr uint32_t carrier_rva = 0xCB9DB0;
 constexpr uint32_t pin_hitch_rva = 0xCB96D0;
-constexpr uint32_t remove_vehicle_rva = 0x105F9F0;
+using native_machines::remove_vehicle_rva;
+using native_machines::remove_vehicle_prologue;
 constexpr uint32_t release_vector_rva = 0x1C0E7A0;
 
 struct NativeIndices { uintptr_t first = 0, end = 0, capacity = 0; };
@@ -156,10 +154,7 @@ uint64_t active_session(uintptr_t site) {
 
 const char* busy_reason(uintptr_t site) {
     if (!engine.walking(site)) return "Step out of the vehicle before despawning placed equipment.";
-    constexpr uint64_t target_signs = 0x8000000080000000ull;
-    if (*reinterpret_cast<const uintptr_t*>(site + dispatch_pending_offset) ||
-        (*reinterpret_cast<const uint64_t*>(site + dispatch_targets_offset) & target_signs) != target_signs ||
-        *reinterpret_cast<const uint8_t*>(site + dispatch_effect_offset))
+    if (native_machines::station_dispatch_active(site))
         return "Wait for the Forward Station operation to finish before despawning equipment.";
     return nullptr;
 }
@@ -414,6 +409,7 @@ void execute(Plan plan, uintptr_t site) {
 
 void after_roster_tick(uintptr_t site, bool log_refusals) {
     reinterpret_cast<void (*)(uintptr_t, bool)>(original_tick)(site, log_refusals);
+    if (installed) track_linked_vehicles(site);
     if (!installed || !queued) return;
     auto confirmed = std::exchange(queued, std::nullopt);
     try {
@@ -461,7 +457,6 @@ bool install(const MLApi& api) {
     constexpr uint8_t excavator_prologue[]{0x48,0x8b,0x89,0x10,0x18,0x01,0x00,0xe9,0x54,0xd2,0xfe,0xff};
     constexpr uint8_t carrier_prologue[]{0x48,0x8b,0x89,0x18,0x18,0x01,0x00,0xe9,0xf4,0x8e,0xfe,0xff};
     constexpr uint8_t pin_hitch_prologue[]{0x56,0x53,0x48,0x83,0xec,0x28,0x48,0x89,0xce,0x48,0x8b,0x89,0x38,0x16,0x01,0x00};
-    constexpr uint8_t remove_vehicle_prologue[]{0x57,0x56,0x53,0x48,0x83,0xec,0x30,0x48,0x8b,0x81,0x18,0x51,0x01,0x00};
     constexpr uint8_t release_vector_prologue[]{0xe9,0xdb,0xff,0xff,0xff};
     const auto matches = [&](uint32_t rva, const auto& bytes) {
         return std::memcmp(api.game + rva, bytes, sizeof bytes) == 0;
@@ -639,6 +634,17 @@ void schedule_spawner_footer(uintptr_t site, const MLImGui& captured) {
 } // namespace
 
 bool initialize_vehicle_cleanup(const MLApi& api) { return cleanup::install(api); }
+
+bool remove_stale_linked_vehicle(uintptr_t site, uint32_t slot) {
+    using namespace cleanup;
+    if (!installed) return false;
+    const PlacedMachine machine{slot, roster(site).at(slot), models(site).at(slot)};
+    if (!machine.machine || !machine.metadata) return false;
+    const Plan plan{site, 0, {machine}};
+    std::set<uintptr_t> failed_links;
+    if (prepare_removal(plan, machine, failed_links)) return false;
+    return engine.remove(site, slot) && !same_machine(site, machine);
+}
 
 void track_vehicle_cleanup_frame(const MLApi& api, uintptr_t site) {
     if (cleanup::installed) cleanup::schedule_spawner_footer(site, cleanup::gui::capture(api));

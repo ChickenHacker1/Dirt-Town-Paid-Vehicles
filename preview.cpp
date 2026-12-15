@@ -34,9 +34,8 @@ int wmain(int argc, wchar_t** argv) {
         std::vector<std::string> tuning_warnings;
         auto global = read_global_pricing(tuning_file, tuning_warnings);
         if (mode) global.mode = *mode;
-        const auto map = global.mode == PricingMode::global_only ? MapPricing{} :
-            read_map_pricing(map_pricing_path(map_file), tuning_warnings);
-        const auto result = scan(roots, argv[1], player_prices, resolve_price_tuning(global, map.fields));
+        const auto map = read_map_pricing(map_pricing_path(map_file), tuning_warnings);
+        const auto result = scan(roots, argv[1], player_prices, resolve_price_tuning(global, map.fields), map.equipment);
         for (auto& q : result.entries)
             std::cout << q.mod << '/' << q.item << '\t' << q.name << '\t' << q.price << '\t' << q.basis << '\n';
         for (const auto& w : tuning_warnings) std::cerr << w << '\n';

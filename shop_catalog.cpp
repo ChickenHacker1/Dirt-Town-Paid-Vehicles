@@ -50,6 +50,14 @@ int read_price(const Catalog& quotes, const std::string& key, int fallback) {
 }
 }  // namespace
 
+std::string format_shop_price(int value, int cents) {
+    auto digits = std::to_string(value);
+    for (int pos = static_cast<int>(digits.size()) - 3; pos > 0; pos -= 3)
+        digits.insert(pos, ",");
+    if (cents) digits += (cents < 10 ? ".0" : ".") + std::to_string(cents);
+    return "$" + digits;
+}
+
 EquipmentKind station_row_kind(uint16_t native_kind) {
     switch (native_kind) {
     case framework::station_vehicle_kind: return EquipmentKind::vehicle;
@@ -94,7 +102,8 @@ std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_cou
             if (known && (v->id == "hauler" || v->id == "dozer" || v->id == "large_loader" || v->id == "truck"))
                 baseline = read_price(quotes, v->category, baseline);
             const auto exact = quotes.prices.find("vanilla/" + std::string(row.name));
-            const int price = exact == quotes.prices.end() ? automatic_price(baseline, quotes.tuning) : exact->second;
+            const int price = quotes.equipment_prices.honor_external && exact != quotes.prices.end() ? exact->second :
+                automatic_price(baseline, quotes.tuning);
             offers.push_back({row.name, label, category, price, kind, true});
             continue;
         }
@@ -108,6 +117,8 @@ std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_cou
             offers.push_back({row.name, label, fallback_category, automatic_price(baseline, quotes.tuning), kind});
         }
     }
+    for (auto& offer : offers)
+        if (const auto price = quotes.equipment_prices.price(offer.id)) offer.price = *price;
     std::sort(offers.begin(), offers.end(), [](const EquipmentOffer& a, const EquipmentOffer& b) {
         return a.name != b.name ? a.name < b.name : a.id < b.id;
     });

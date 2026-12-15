@@ -2,15 +2,28 @@
 
 Paid Vehicles is a standalone Dirt Town mod that adds equipment purchases and ownership to the Forward Station. Players can buy stock and compatible modded vehicles, attachments, and trailers. Equipment authors can set prices, map creators can tune purchase prices for a site, and code mods can build progression around ownership and vehicle access.
 
+## What's new in 0.2.26
+
+- Fixed equipment ownership across regular sites. Vehicle, attachment, and trailer purchases and sales are shared through the player profile. Sites with **Map-only ownership** enabled keep a separate fleet per save.
+- Map authors can grant starting vehicles with their fitted attachments, preview equipment prices as they adjust price weights, set exact prices, and choose whether to honor external price overrides.
+
+[Changelog and play-test checklist](CHANGELOG.md)
+
 ## Install and play
 
-Paid Vehicles 0.1.37 supports Windows x64, Dirt Town 0.2.0 public Steam build 27366926 (`25c710534b58`), and Dirt Town Mod Loader 4.0.1. Install the loader's player ZIP before installing Paid Vehicles. [Dirt Town Mod Loader 4.0.1](https://github.com/veilednet/DirtTownModLoader/releases/tag/v4.0.1)
+Paid Vehicles 0.2.26 supports Windows x64, Dirt Town 0.2.0 public Steam build 27366926 (`25c710534b58`), and Dirt Town Mod Loader 4.0.1. Install the loader's player ZIP before installing Paid Vehicles. [Dirt Town Mod Loader 4.0.1](https://github.com/veilednet/DirtTownModLoader/releases/tag/v4.0.1)
 
-1. Close Dirt Town and place `Paid-Vehicles-0.1.37.zip` in the `mods` folder beside `dirttown.exe`. Leave the ZIP intact.
+1. Close Dirt Town and place `Paid-Vehicles-0.2.26.zip` in the `mods` folder beside `dirttown.exe`. Leave the ZIP intact.
 2. When updating, move the older Paid Vehicles ZIP or unpacked folder out of `mods` so the loader sees one copy.
 3. Launch a single-player site. Open **Forward Station → Shop**, choose a vehicle, attachment, or trailer, and confirm the purchase.
 
-Purchases use the in-game balance and unlock one unit per model for dispatch. Ownership is recorded in the site's normal terrain save. A dispatch that includes a separately listed fitted attachment also requires ownership of that attachment. Placed vehicles with a recognized model ID require ownership for entry by default. The game continues to handle Materials purchases.
+Purchases use the in-game balance and unlock one unit per model for dispatch. Ordinary sites share equipment ownership through the player profile. Sites with **Map-only ownership** enabled store their fleet in the terrain save. If the Forward Station selects an unowned attachment, it dispatches the owned vehicle without it. Buy the attachment separately to have it fitted. Placed vehicles with a recognized model ID require ownership for entry by default. The game continues to handle Materials purchases.
+
+To carry forward purchases from an older regular-site save, open that save once and save or leave the site normally. Sales already recorded in the shared fleet still take precedence.
+
+Purchases and sales use Dirt Town's native profile balance by default. With Cash Control installed, a site with Cash Control enabled uses its own wallet.
+
+Select an owned vehicle at the Forward Station and choose **Sell vehicle** beside **Despawn**. Select **Sell for** with the displayed amount to confirm. The station despawns deployed copies, removes the model from your fleet, and credits 75% of the current Shop price without a return fee. The Shop also supports selling owned vehicles.
 
 Dirt Town loads Workshop equipment directly. The Shop prices the compatible equipment the game exposes in its station catalog. Generated prices are provisional. A fresh save with little or no money may need a starting equipment grant, mission payouts, or custom pricing to get going.
 
@@ -28,11 +41,14 @@ Use positive whole amounts in game currency. The Shop shows the final quote afte
 
 ## For map creators
 
-1. Open a saved local map in the site editor and click **Pricing** in the bottom toolbar.
-2. Check **Set** next to the fields you want the map to supply. Use the **Overall price multiplier** to scale calculated prices, or adjust individual weights such as cargo space, engine power, and gearing. A component weight of `1.0` uses its standard influence. Values such as `0.5` and `1.5` reduce or increase that influence.
-3. Click **Save map pricing**. When sharing the map, include the generated `<map>.paid-vehicles.toml` alongside the map's `<map>.toml` in the local site folder, `%APPDATA%/Dirt Town/<profile>/sites/<map>/`. Keep both files together and give them the same map name.
+To grant a starting vehicle, select it in the site editor, choose its attachment, check **Owned**, and save the map. A new single-player save starts with that vehicle model and its fitted attachment at no cost. Choosing **None** grants only the vehicle. The placement grants ownership when **Map-only ownership** is enabled as well.
 
-The companion file contains only the controls you set. The player's tuning mode determines whether the map takes priority and which settings fill in the unchecked fields. Exact item prices use the specified amounts and bypass the map multiplier. [Map packaging and tuning guide](package/paid_vehicles/PRICING.md)
+1. Open a saved local map in the site editor and click **Pricing** in the bottom toolbar.
+2. Turn on **Map-only ownership** to give this map its own fleet. Check **Set** next to the price weights you want the map to supply.
+3. Search **Price preview** to see live quotes for installed vehicles, attachments, and trailers. Select an item to enter its exact **Map price**. Turn off **Honor external price overrides** to use calculated prices for items without a map price.
+4. Click **Save** at the bottom of the Pricing panel. When sharing the map, include the generated `<map>.paid-vehicles.toml` alongside the map's `<map>.toml` in the local site folder, `%APPDATA%/Dirt Town/<profile>/sites/<map>/`. Keep both files together and give them the same map name. Include the compatible equipment pack when the map relies on modded items.
+
+Map prices apply in all three player pricing modes and bypass price weights. The player's tuning mode controls how calculated prices use those weights. [Map packaging and tuning guide](package/paid_vehicles/PRICING.md)
 
 ## For code mod developers
 

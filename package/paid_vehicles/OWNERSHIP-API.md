@@ -38,13 +38,15 @@ Use the built-in catalog ID for stock equipment and the manifest item ID for off
 | `set_owned(site, item_id, 1)` | Grant one unit of the model for dispatch. |
 | `set_owned(site, item_id, 0)` | Revoke the model's Paid Vehicles dispatch access. Existing equipment stays on the site. |
 
-The setter is idempotent. The game records changes the next time it saves. Grants and revocations carry no charge or refund.
+The setter is idempotent. Ownership is recorded in the player profile on ordinary sites and in the active terrain save on sites with **Map-only ownership**. Grants and revocations carry no charge or refund.
 
 ## Read shop prices and affordability
 
 Paid Vehicles 0.1.17 extends the same version 1 table with `visit_vehicles`. Check that the returned `size` covers the extended table before calling it. The visitor receives loaded vehicle model IDs, shop categories, current prices, ownership and affordability for the active save. Copy any strings needed after the callback. An unowned vehicle is affordable when the player can buy one at its current shop price. The query makes no purchase and returns `PV_VISIT_OK` on success or `PV_OWNERSHIP_UNAVAILABLE` when the active vehicle economy cannot be read.
 
 Read offers again when you need the current price or affordability. The visitor uses the active site's [map pricing and player fallback mode](PRICING.md) even before opening the Shop.
+
+Paid Vehicles uses Cash Control's active map wallet when available. The prerelease `PVGetCashGroup` and `PVGetLinkedRun` compatibility exports return `0` in this single-map release.
 
 | Result | Meaning |
 | --- | --- |

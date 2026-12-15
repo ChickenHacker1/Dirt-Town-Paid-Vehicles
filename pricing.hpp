@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
 enum class PriceControl : size_t {
@@ -66,9 +68,37 @@ struct GlobalPricing {
     PricingMode mode = PricingMode::map_first_global;
 };
 
+struct EquipmentPriceRules {
+    bool honor_external = true;
+    std::map<std::string, int, std::less<>> exact;
+
+    std::optional<int> price(std::string_view id) const {
+        const auto found = exact.find(id);
+        if (found == exact.end()) return {};
+        return found->second;
+    }
+
+    bool operator==(const EquipmentPriceRules& other) const {
+        return honor_external == other.honor_external && exact == other.exact;
+    }
+};
+
+inline bool valid_ownership_group(std::string_view group) {
+    return group.size() == 32 && group.find_first_not_of("0123456789abcdef") == group.npos;
+}
+
 struct MapPricing {
     PriceOverrides fields{};
     bool editable = true;
+    bool map_only_ownership = false;
+    EquipmentPriceRules equipment;
+    std::string ownership_group;
+
+    bool operator==(const MapPricing& other) const {
+        return fields == other.fields && editable == other.editable &&
+               map_only_ownership == other.map_only_ownership && equipment == other.equipment &&
+               ownership_group == other.ownership_group;
+    }
 };
 
 inline PriceTuning resolve_price_tuning(const GlobalPricing& global, const PriceOverrides& map = {}) {

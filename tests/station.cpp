@@ -6,6 +6,8 @@
 namespace {
 const StationRow station_rows[] {
     {"dozer", "Crawler dozer", 0, 0x100},
+    {"large_loader", "Large wheel loader", 0, 0x100},
+    {"large_bucket", "Large bucket", 0, 0x101},
     {"bucket", "Loader bucket", 0, 0x101},
     {"tiltrotator", "Tiltrotator", 0, 0x001},
     {"trailer", "Tipping trailer", 0, 0x102},
@@ -16,6 +18,10 @@ std::set<std::string_view> purchased;
 bool paid = true;
 int fulfilled;
 int denied;
+int ordered_bare;
+std::string_view submitted_option;
+constexpr uint32_t fixture_order_flags = 0x01000001;
+constexpr uint16_t fixture_station_flags = 0x0101;
 
 void* test_catalog(StationCatalog* result) {
     *result = {station_rows, std::size(station_rows)};
@@ -28,7 +34,8 @@ bool can_dispatch(std::string_view item) {
 }
 
 bool can_order(std::string_view item, std::string_view option = {}) {
-    const NativeOrder request{{item.data(), item.size()}, {}, {option.data(), option.size()}};
+    const NativeOrder request{{item.data(), item.size()}, {}, {option.data(), option.size()}, {},
+                             fixture_order_flags, fixture_station_flags};
     const int previous_fulfilled = fulfilled;
     const int previous_denied = denied;
     authorize_station_order(dispatch_site, &request);
@@ -51,14 +58,22 @@ bool initialize_vehicle_cleanup(const MLApi&) { return true; }
 int main() {
     std::array<uint8_t, online_offset + 1> site{};
     MLApi api{};
-    api.Toast = [](const char*) { ++denied; };
+    api.Toast = [](const char* message) {
+        if (std::string_view(message).find("without the attachment") == std::string_view::npos) ++denied;
+        else ++ordered_bare;
+    };
     loader = &api;
     read_catalog = &test_catalog;
     enabled = true;
     dispatch_site = reinterpret_cast<uintptr_t>(site.data());
     original_visibility[0] = original_visibility[1] =
         reinterpret_cast<void*>(static_cast<Visibility>([](const VisibilityKey*) { return true; }));
-    original_order = reinterpret_cast<void*>(static_cast<Order>([](uintptr_t, const NativeOrder*) { ++fulfilled; }));
+    original_order = reinterpret_cast<void*>(static_cast<Order>([](uintptr_t, const NativeOrder* order) {
+        assert(order->order_flags == fixture_order_flags && order->station_flags == fixture_station_flags);
+        const auto& option = order->option;
+        submitted_option = option.length ? std::string_view(option.name, option.length) : std::string_view{};
+        ++fulfilled;
+    }));
 
     for (const auto* id : {"dozer", "bucket", "tiltrotator", "trailer"}) {
         assert(!can_dispatch(id) && !can_order(id));
@@ -72,12 +87,18 @@ int main() {
     purchased.insert("dozer");
     assert(can_dispatch("dozer") && can_order("dozer"));
     assert(!station_hides_placed_vehicle(dispatch_site, "dozer"));
-    assert(!can_order("dozer", "bucket"));
-    assert(!can_order("dozer", "tiltrotator"));
     assert(!can_order("dozer", "trailer"));
+    assert(!can_order("large_loader", "large_bucket") && !ordered_bare);
+    purchased.insert("large_loader");
+    assert(can_dispatch("large_loader"));
+    assert(!can_order("large_bucket"));
+    assert(can_order("large_loader", "large_bucket") && submitted_option.empty() && ordered_bare == 1);
+    assert(!purchased.count("large_bucket"));
+    purchased.insert("large_bucket");
+    assert(can_order("large_loader", "large_bucket") && submitted_option == "large_bucket" && ordered_bare == 1);
     for (const auto* id : {"bucket", "tiltrotator", "trailer"}) {
         purchased.insert(id);
-        assert(can_dispatch(id) && can_order(id) && can_order("dozer", id));
+        assert(can_dispatch(id) && can_order(id) && can_order("dozer", id) && submitted_option == id);
     }
 
     purchased.clear();

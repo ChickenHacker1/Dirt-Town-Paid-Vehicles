@@ -29,6 +29,12 @@ double scale(uintptr_t site) {
 }
 
 const auto scale_index = static_cast<size_t>(PriceControl::scale);
+const auto engine_index = static_cast<size_t>(PriceControl::engine_power);
+constexpr StationRow preview_rows[]{{"medium_loader", "Medium loader", 0, 0x100},
+                                    {"trailer", "Trailer", 0, 0x102},
+                                    {"powered", "Powered vehicle", 0, 0x100},
+                                    {"preview_bucket", "Fixture bucket", 0, 0x101}};
+StationCatalog fixture_preview_catalog{preview_rows, std::size(preview_rows)};
 int buttons_drawn;
 bool click_pricing;
 ImFont* editor_font;
@@ -60,6 +66,10 @@ bool fixture_toolbar(uintptr_t, uintptr_t, uintptr_t, float) {
     return false;
 }
 bool fixture_input(uint32_t*, uintptr_t, uintptr_t, uintptr_t) { return false; }
+void* fixture_equipment(StationCatalog* catalog) {
+    *catalog = fixture_preview_catalog;
+    return catalog;
+}
 
 void fixture_frame(uintptr_t site, bool click = false) {
     click_pricing = click;
@@ -77,8 +87,26 @@ void push_fixture_editor_style() {
         widest_label_width = std::max(widest_label_width, ImGui::CalcTextSize(field.label).x);
 }
 
+ImGuiWindow& pricing_body(ImGuiWindow& panel) {
+    const auto id = panel.GetID("##pricing_body");
+    for (auto* child : panel.DC.ChildWindows)
+        if (child->ChildId == id) return *child;
+    std::abort();
+}
+
+ImGuiTable* panel_table(ImGuiWindow& panel, std::string_view first_column) {
+    const auto& body = pricing_body(panel);
+    auto& tables = ImGui::GetCurrentContext()->Tables;
+    for (int i = 0; i < tables.GetMapSize(); ++i) {
+        auto* table = tables.TryGetMapData(i);
+        if (table && table->LastFrameActive == ImGui::GetFrameCount() && table->OuterWindow == &body &&
+            first_column == ImGui::TableGetColumnName(table, 0)) return table;
+    }
+    return nullptr;
+}
+
 ImGuiTable& pricing_table(ImGuiWindow& panel) {
-    auto* table = ImGui::TableFindByID(panel.GetID("##map_weights"));
+    auto* table = panel_table(panel, component_heading);
     assert(table && table->ColumnsCount == 3);
     return *table;
 }
@@ -94,11 +122,11 @@ void verify_value_column(const ImGuiTable& table) {
 }
 
 void verify_pricing_layout(uintptr_t site, ImGuiWindow& panel) {
-    editor.draft[scale_index] = 1.23457;
-    editor.draft[static_cast<size_t>(PriceControl::engine_power)] = 1.2345e-250;
+    editor.draft.fields[scale_index] = 1.23457;
+    editor.draft.fields[static_cast<size_t>(PriceControl::engine_power)] = 1.2345e-250;
     fixture_frame(site);
     const auto& default_table = pricing_table(panel);
-    assert(default_table.InnerWindow == &panel);
+    assert(default_table.InnerWindow == &pricing_body(panel));
     verify_value_column(default_table);
     ImGui::SetWindowPos(&panel, {35.f, 53.f});
     for (const float pixels : {13.f, 20.f, 26.f}) {
@@ -109,7 +137,7 @@ void verify_pricing_layout(uintptr_t site, ImGuiWindow& panel) {
         fixture_frame(site);
         fixture_frame(site);
         const auto& table = pricing_table(panel);
-        assert(table.InnerWindow == &panel);
+        assert(table.InnerWindow == &pricing_body(panel));
         verify_value_column(table);
         const auto& component = table.Columns[0];
         assert(component.WorkMinX + widest_label_width <= component.ClipRect.Max.x);
@@ -125,13 +153,134 @@ void verify_pricing_layout(uintptr_t site, ImGuiWindow& panel) {
     fixture_frame(site);
     auto& table = pricing_table(panel);
     assert(panel.Pos.x + panel.Size.x <= io.DisplaySize.x);
-    assert(table.InnerWindow != &panel && table.InnerWindow->ScrollMax.x > 0.f);
+    assert(table.InnerWindow != &pricing_body(panel) && table.InnerWindow->ScrollMax.x > 0.f);
     ImGui::SetScrollX(table.InnerWindow, table.InnerWindow->ScrollMax.x);
     fixture_frame(site);
     verify_value_column(pricing_table(panel));
     editor_font_pixels = 13.f;
     io.DisplaySize = display;
     editor.draft = {};
+}
+
+int preview_price(std::string_view id) {
+    const auto& offers = editor.preview.offers;
+    const auto found = std::find_if(offers.begin(), offers.end(), [id](const auto& offer) { return offer.id == id; });
+    assert(found != offers.end());
+    return found->price;
+}
+
+void verify_price_preview(uintptr_t site, ImGuiWindow& panel) {
+    editor.draft.fields[scale_index] = 2.0;
+    editor.draft.fields[engine_index] = 0.0;
+    ImGui::SetWindowSize(&panel, {950.f, 620.f});
+    fixture_frame(site);
+    auto* quotes = panel_table(panel, "Equipment");
+    assert(quotes && quotes->OuterRect.Min.x >= pricing_table(panel).OuterRect.Max.x);
+    assert(editor.preview.offers.size() == std::size(preview_rows));
+    assert(preview_price("medium_loader") == 104000 && preview_price("powered") == 20000);
+    assert(preview_price("preview_bucket") == 777 && preview_price("trailer") == 30000);
+
+    editor.draft.fields[engine_index] = 1.0;
+    fixture_frame(site);
+    assert(preview_price("powered") == 22400 && preview_price("preview_bucket") == 777);
+    editor.draft.equipment.exact.insert_or_assign("preview_bucket", 555);
+    editor.draft.equipment.exact.insert_or_assign("medium_loader", 22000);
+    fixture_frame(site);
+    assert(preview_price("preview_bucket") == 555 && preview_price("medium_loader") == 22000);
+    editor.draft.equipment.honor_external = false;
+    editor.draft.equipment.exact.erase("preview_bucket");
+    fixture_frame(site);
+    assert(preview_price("preview_bucket") != 777 && preview_price("medium_loader") == 22000);
+    assert(scale(site) == 1.5);
+    assert(!fs::exists(map_pricing_path(editor.local_map)));
+
+    strcpy_s(editor.preview.filter, "absent equipment");
+    fixture_frame(site);
+    assert(!panel_table(panel, "Equipment"));
+    strcpy_s(editor.preview.filter, "bucket");
+    fixture_frame(site);
+    assert(panel_table(panel, "Equipment"));
+    editor.preview.filter[0] = '\0';
+
+    editor.draft.fields[scale_index] = 0.0;
+    fixture_frame(site);
+    assert(!panel_table(panel, "Equipment"));
+    editor.draft = {};
+}
+
+void verify_price_preview_resize(uintptr_t site, ImGuiWindow& panel) {
+    constexpr size_t additional_count = 50;
+    std::array<std::string, additional_count> additional_ids;
+    std::array<StationRow, std::size(preview_rows) + additional_count> equipment;
+    std::copy(std::begin(preview_rows), std::end(preview_rows), equipment.begin());
+    for (size_t i = 0; i < additional_ids.size(); ++i) {
+        additional_ids[i] = "equipment_" + std::to_string(i);
+        equipment[std::size(preview_rows) + i] = {additional_ids[i].c_str(), nullptr, 0, 0x100};
+    }
+    fixture_preview_catalog = {equipment.data(), equipment.size()};
+    editor.preview.tuning.reset();
+    const auto original_size = panel.Size;
+    ImGui::SetWindowPos(&panel, {35.f, 53.f});
+
+    for (const float width : {520.f, 950.f}) {
+        const auto resize = [&](float height) {
+            ImGui::SetWindowSize(&panel, {width, height});
+            fixture_frame(site);
+            fixture_frame(site);
+            const auto* preview = panel_table(panel, "Equipment");
+            assert(preview && editor.preview.offers.size() == equipment.size());
+            const auto& settings = pricing_table(panel);
+            if (width == 520.f) assert(preview->OuterRect.Min.y >= settings.OuterRect.Max.y);
+            else assert(preview->OuterRect.Min.x >= settings.OuterRect.Max.x);
+            return preview;
+        };
+
+        const auto* compact = resize(650.f);
+        const float compact_height = compact->OuterRect.GetHeight();
+        const float compact_scroll = compact->InnerWindow->ScrollMax.y;
+        const auto* expanded = resize(815.f);
+        assert(expanded->OuterRect.GetHeight() > compact_height + 150.f);
+        const auto& body = pricing_body(panel);
+        assert(expanded->OuterRect.Max.y >= body.InnerRect.Max.y - body.WindowPadding.y - 3.f);
+        assert(expanded->OuterRect.Max.y <= body.InnerRect.Max.y - body.WindowPadding.y + 1.f);
+        assert(expanded->InnerWindow->ScrollMax.y > 0.f && expanded->InnerWindow->ScrollMax.y < compact_scroll);
+        const auto* restored = resize(650.f);
+        assert(restored->OuterRect.GetHeight() == compact_height);
+    }
+
+    ImGui::SetWindowSize(&panel, {520.f, 360.f});
+    fixture_frame(site);
+    fixture_frame(site);
+    auto& body = pricing_body(panel);
+    assert(body.ScrollMax.y > 0.f && panel.ScrollMax.y == 0.f);
+    ImGui::SetScrollY(&body, body.ScrollMax.y);
+    fixture_frame(site);
+    const auto* scrolled = panel_table(panel, "Equipment");
+    assert(scrolled && scrolled->OuterRect.GetHeight() >= 3.f * editor_font_pixels);
+    assert(scrolled->InnerWindow->ScrollMax.y > 0.f);
+
+    fixture_preview_catalog = {preview_rows, std::size(preview_rows)};
+    editor.preview.tuning.reset();
+    ImGui::SetScrollY(&body, 0.f);
+    ImGui::SetWindowSize(&panel, original_size);
+}
+
+void click_footer(uintptr_t site, ImGuiWindow& panel, bool save, bool enabled = true) {
+    fixture_frame(site);
+    const auto& style = ImGui::GetStyle();
+    const float height = editor_font_pixels + 2.f * style.FramePadding.y;
+    const float x = save ? panel.InnerRect.Min.x + panel.WindowPadding.x + 10.f :
+                           panel.InnerRect.Max.x - panel.WindowPadding.x - 10.f;
+    const float y = panel.InnerRect.Max.y - panel.WindowPadding.y - height * 0.5f;
+    auto& io = ImGui::GetIO();
+    io.AddMousePosEvent(x, y);
+    fixture_frame(site);
+    if (enabled)
+        assert(ImGui::GetCurrentContext()->HoveredId == panel.GetID(save ? "Save" : "Cancel"));
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    fixture_frame(site);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    fixture_frame(site);
 }
 } // namespace
 
@@ -143,14 +292,24 @@ int wmain() {
     const auto profile = fixture / (L"profiles-" + std::to_wstring(GetCurrentProcessId())) / L"Dirt Town";
     const auto map_a = profile / L"123/sites/Valley/Valley.toml";
     const auto map_b = profile / L"123/sites/Quarry/Quarry.toml";
+    const auto map_c = profile / L"123/sites/Depot/Depot.toml";
     assert(SetEnvironmentVariableW(L"APPDATA", profile.parent_path().c_str()));
     write_file(map_a, "name = 'Valley'\n");
     write_file(map_b, "name = 'Quarry'\n");
+    write_file(map_c, "name = 'Depot'\n");
     write_file(fixture / "prices.toml", "[prices]\nvehicle = 10000\n");
     const auto global = fixture / "mod_configs/paid_vehicles/tuning.toml";
     write_file(global, "[tuning]\nscale = 1.5\nengine_power = 2\n");
-    PriceOverrides initial{};
-    initial[scale_index] = 2.0;
+    const auto pack = profile / L"123/mods/preview_pack";
+    write_file(pack / "mod.toml", "format = 2\nid = 'preview_pack'\n# paid-vehicles: preview_bucket = 777\n"
+                                     "[[item]]\nid = 'powered'\nfile = 'powered.toml'\n"
+                                     "[[item]]\nid = 'preview_bucket'\nfile = 'preview_bucket.toml'\n"
+                                     "[[item]]\nid = 'inactive'\nfile = 'inactive.toml'\n");
+    write_file(pack / "powered.toml", "[[seat]]\n[[engine]]\npower = 600000\n");
+    write_file(pack / "preview_bucket.toml", "[hooks]\n[bucket]\nhalf_width = 2\n");
+    write_file(pack / "inactive.toml", "[[seat]]\n");
+    MapPricing initial;
+    initial.fields[scale_index] = 2.0;
     save_map_pricing(map_pricing_path(map_a), initial);
 
     module = GetModuleHandleW(nullptr);
@@ -168,8 +327,9 @@ int wmain() {
     assert(second.revision > revision_a && second.tuning.value(PriceControl::scale) == 1.5);
     assert(shop_offers({equipment, 1}, 1, second).front().price == 78000);
 
-    PriceOverrides quarry{};
-    quarry[scale_index] = 0.75;
+    MapPricing quarry;
+    quarry.fields[scale_index] = 0.75;
+    quarry.equipment.exact.emplace("trailer", 4125);
     save_map_pricing(map_pricing_path(map_b), quarry);
     assert(scale(site.address()) == 0.75);
     write_file(global, "mode = 'global only'\n[tuning]\nscale = 3.0\n");
@@ -197,6 +357,8 @@ int wmain() {
     fixture_api.game = image.data();
     fixture_api.ImGui = &fixture_imgui;
     loader = &fixture_api;
+    preview_station = &fixture_equipment;
+    preview_stock_count = 2;
     installed = true;
     stock_button = &fixture_button;
     push_editor_style = &push_fixture_editor_style;
@@ -206,25 +368,46 @@ int wmain() {
     original_input = reinterpret_cast<void*>(&fixture_input);
 
     fixture_frame(site.address(), true);
-    assert(buttons_drawn == 1 && editor.open && editor.draft == PriceOverrides{});
+    assert(buttons_drawn == 1 && editor.open && editor.draft.fields == PriceOverrides{} && !editor.draft.map_only_ownership);
     auto* panel = ImGui::FindWindowByName("Pricing###paid_vehicles_editor_pricing");
     assert(panel);
     verify_pricing_layout(site.address(), *panel);
+    verify_price_preview(site.address(), *panel);
+    verify_price_preview_resize(site.address(), *panel);
+    ImGui::SetWindowSize(panel, {520.f, 360.f});
+    editor.draft.fields[scale_index] = 0.0;
+    click_footer(site.address(), *panel, true, false);
+    assert(editor.open && !fs::exists(map_pricing_path(map_a)));
     uint32_t mouse = 0x401;
     assert(!filter_editor_input(&mouse, 0, 0, 0) && mouse == 0);
-    editor.draft[scale_index] = 4.0;
-    save_editor();
+    editor.draft.fields[scale_index] = 4.0;
+    editor.draft.map_only_ownership = true;
+    editor.draft.equipment.honor_external = false;
+    editor.draft.equipment.exact.emplace("preview_bucket", 800);
+    click_footer(site.address(), *panel, true);
     assert(!editor.open && scale(site.address()) == 4.0);
     std::vector<std::string> warnings;
     const auto author_file = read_map_pricing(map_pricing_path(map_a), warnings);
     assert(author_file.fields[scale_index] == 4.0 && !author_file.fields[static_cast<size_t>(PriceControl::engine_power)]);
+    assert(author_file.map_only_ownership);
+    assert(!author_file.equipment.honor_external && author_file.equipment.price("preview_bucket") == 800);
+    const auto gameplay_quotes = shop_offers({preview_rows, std::size(preview_rows)}, 2, current_price_catalog(site.address()));
+    assert(std::any_of(gameplay_quotes.begin(), gameplay_quotes.end(), [](const auto& offer) {
+        return offer.id == "preview_bucket" && offer.price == 800;
+    }));
     assert(read_global_pricing(global, warnings).fields[scale_index] == 1.5);
     assert(warnings.empty());
 
     fixture_frame(site.address(), true);
-    assert(editor.open && editor.draft[scale_index] == 4.0);
-    editor.draft[scale_index] = 8.0;
-    fixture_frame(site.address(), true);
+    assert(editor.open && editor.draft.fields[scale_index] == 4.0 && editor.draft.map_only_ownership);
+    auto external_edit = author_file;
+    external_edit.equipment.exact.insert_or_assign("preview_bucket", 900);
+    save_map_pricing(map_pricing_path(map_a), external_edit);
+    save_editor();
+    assert(editor.open && !editor.status.empty());
+    assert(read_map_pricing(map_pricing_path(map_a), warnings).equipment.price("preview_bucket") == 900);
+    editor.draft.fields[scale_index] = 8.0;
+    click_footer(site.address(), *panel, false);
     assert(!editor.open && scale(site.address()) == 4.0);
     mouse = 0x401;
     assert(!filter_editor_input(&mouse, 0, 0, 0) && mouse == 0x401);
@@ -233,10 +416,59 @@ int wmain() {
     site.set(map_b);
     fixture_frame(site.address());
     assert(!editor.open && scale(site.address()) == 0.75);
+    write_file(global, "mode = 'global only'\n[tuning]\nscale = 3.0\n");
+    fixture_frame(site.address(), true);
+    assert(editor.preview.source->global.mode == PricingMode::global_only);
+    assert(preview_price("medium_loader") == 39000 && scale(site.address()) == 3.0);
+    assert(preview_price("trailer") == 4125 && current_price_catalog(site.address()).equipment_prices.price("trailer") == 4125);
+    if constexpr (!framework::release_features::linked_maps) {
+        const auto valley_before = read_map_pricing(map_pricing_path(map_a), warnings);
+        assert(editor.open && editor.maps.empty() && !editor.link_target);
+        editor.draft.map_only_ownership = true;
+        editor.link_target = 0;
+        save_editor();
+        const auto quarry = read_map_pricing(map_pricing_path(map_b), warnings);
+        assert(!editor.open && quarry.map_only_ownership && quarry.ownership_group.empty());
+        assert(quarry.equipment.price("trailer") == 4125);
+        assert(read_map_pricing(map_pricing_path(map_a), warnings) == valley_before);
+        const auto previous_draws = buttons_drawn;
+        site.set(fixture / "missing" / "missing.toml");
+        fixture_frame(site.address(), true);
+        assert(buttons_drawn == previous_draws && !editor.open);
+        ImGui::DestroyContext();
+        std::puts("Pricing editor preview, price overrides, viewport input, and single-map ownership passed.");
+        return 0;
+    }
+    const auto select_link = [&](std::string_view name) {
+        const auto target = std::find_if(editor.maps.begin(), editor.maps.end(), [&](const auto& map) { return map.name == name; });
+        assert(target != editor.maps.end());
+        editor.draft.map_only_ownership = true;
+        editor.link_target = static_cast<size_t>(target - editor.maps.begin());
+        save_editor();
+        assert(!editor.open);
+    };
+    assert(editor.open);
+    select_link("Valley");
+    const auto valley_link = read_map_pricing(map_pricing_path(map_a), warnings);
+    const auto quarry_link = read_map_pricing(map_pricing_path(map_b), warnings);
+    assert(valid_ownership_group(valley_link.ownership_group) && quarry_link.ownership_group == valley_link.ownership_group);
+    assert(valley_link.map_only_ownership && quarry_link.map_only_ownership);
+    assert(valley_link.equipment.price("preview_bucket") == 900 && quarry_link.equipment.price("trailer") == 4125);
+
+    site.set(map_c);
+    fixture_frame(site.address(), true);
+    select_link("Quarry");
+    assert(read_map_pricing(map_pricing_path(map_c), warnings).ownership_group == quarry_link.ownership_group);
+    fixture_frame(site.address(), true);
+    editor.draft.ownership_group.clear();
+    save_editor();
+    const auto depot = read_map_pricing(map_pricing_path(map_c), warnings);
+    assert(depot.map_only_ownership && depot.ownership_group.empty());
+    assert(read_map_pricing(map_pricing_path(map_b), warnings) == quarry_link);
     const auto previous_draws = buttons_drawn;
     site.set(fixture / "missing" / "missing.toml");
     fixture_frame(site.address(), true);
     assert(buttons_drawn == previous_draws && !editor.open);
     ImGui::DestroyContext();
-    std::puts("Pricing editor layout, two-map cache, clean authoring, fallback modes, and terrain input passed.");
+    std::puts("Pricing editor layout, responsive preview, live draft quotes, map ownership, and terrain input passed.");
 }

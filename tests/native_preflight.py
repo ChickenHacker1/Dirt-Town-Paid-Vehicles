@@ -50,7 +50,7 @@ def validate(path):
     image = Image(path)
     source = "\n".join((ROOT / name).read_text(encoding="utf-8-sig") for name in (
         "native_build.hpp", "native_site.hpp", "pricing_editor.cpp", "mod.cpp", "station.cpp", "shop.cpp", "ownership.cpp",
-        "vehicle_entry.cpp", "vehicle_cleanup.cpp", "native_machines.hpp", "framework/station_catalog.hpp"))
+        "vehicle_entry.cpp", "vehicle_cleanup.cpp", "native_machines.hpp", "framework/station_catalog.hpp", "register_runs.cpp"))
 
     def value(name):
         if name.startswith("0x"):
@@ -65,13 +65,15 @@ def validate(path):
     # Each UI hook must still be inside the retail Station or its native caller.
     # The save hooks and HUD are also called from other parts of the executable.
     callers = {
-        0x9121F6: 0x909040, 0x91C1C5: 0x909040, 0x91D030: 0x909040,
+        0x9091DF: 0x909040, 0x9095B1: 0x909040, 0x9121F6: 0x909040, 0x91C1C5: 0x909040, 0x91D030: 0x909040,
         0x930614: 0x91F850,
+        0x8EB689: 0x8EB650, 0x1296867: 0x1294410,
+        0x128552A: 0x12846C0, 0x1285E1D: 0x12846C0,
         0xACA8CF: 0xACA770, 0xAAE0B2: 0xAACF50, 0x98C739: 0x98A8D0,
         0x12F33C2: 0x12F2980, 0x12F3532: 0x12F2980,
         0x12F398C: 0x12F2980, 0x12F3F8C: 0x12F2980, 0x12F57FD: 0x12F2980,
         0x12F5F37: 0x12F2980, 0x12F5FEA: 0x12F2980, 0x12F607C: 0x12F2980,
-        0x12F6156: 0x12F2980,
+        0x12F6156: 0x12F2980, 0x12F7A44: 0x12F2980, 0x12FAAF6: 0x12F2980,
         0xF71224: 0xF5D1B0, 0x1090DCA: 0x10908B0, 0x10914A3: 0x1090FA0,
         0x11FC757: 0x11FC6A0, 0x11FC77B: 0x11FC6A0,
         0x907445: 0x9059A0, 0x9075CE: 0x9059A0, 0x9075DB: 0x9059A0,
@@ -83,13 +85,21 @@ def validate(path):
         raise ValueError("The audited call sites differ from the module's registrations")
     for address, function in hooks.items():
         image.call(address, function, callers[address])
+    image.call(0x1297E3F, 0x1280CF0, 0x1294410)  # Site Register list with its native path rows.
+    image.call(0x1281D03, 0x183F930, 0x1280CF0)  # Site Register row names in both native layouts.
+    image.call(0x12824D0, 0x183F930, 0x1280CF0)
+    image.match(0x1284788, bytes.fromhex("486380200100004869f8d0000000"))
+    image.match(0x128541A, bytes.fromhex("4869dba80000004c01fb"))
 
     for name, signature in (
         ("catalog_rva", "prologue"), ("image_rva", "image_prologue"),
-        ("measure_rva", "measure_prologue"),
+        ("measure_rva", "measure_prologue"), ("station_slot_rva", "station_slot_prologue"),
+        ("station_return_refusal_rva", "station_return_refusal_prologue"),
         ("find_rva", "find_prologue"), ("insert_rva", "insert_prologue"),
         ("append_rva", "append_prologue"), ("destroy_string_rva", "destroy_prologue"),
         ("delete_rva", "delete_prologue"),
+        ("next_node_rva", "next_node_prologue"), ("previous_node_rva", "previous_node_prologue"),
+        ("unlink_node_rva", "unlink_prologue"),
         ("editor_button_rva", "button_prologue"), ("push_editor_style_rva", "push_style_prologue"),
         ("pop_editor_style_rva", "pop_style_prologue"),
         ("driver_rva", "driver_prologue"), ("passenger_rva", "passenger_prologue"),
@@ -101,6 +111,7 @@ def validate(path):
         ("occupied_rva", "occupied_prologue"), ("detach_from_tug_rva", "detach_from_tug_prologue"),
         ("excavator_rva", "excavator_prologue"), ("carrier_rva", "carrier_prologue"), ("pin_hitch_rva", "pin_hitch_prologue"),
         ("remove_vehicle_rva", "remove_vehicle_prologue"),
+        ("saved_spawn_rva", "saved_spawn_prologue"), ("vehicle_player_rva", "vehicle_player_prologue"),
         ("release_vector_rva", "release_vector_prologue"),
     ):
         match = re.search(rf"\b{signature}\[\]\s*\{{([^}}]+)\}}", source)
@@ -115,6 +126,9 @@ def validate(path):
         ("native_category_offset", 0x12F580A, "3887"),
         ("native_owned_offset", 0xCEABEF, "488d89"),
         ("money_offset", 0x12F3D56, "c5fb1088"),
+        ("local_player_offset", 0x1066AC0, "8b91"),
+        ("placed_attachment_choice_offset", 0xA1A78F, "488d97"),
+        ("placed_attachment_model_offset", 0xF2F3C1, "498d8d"),
         ("loaded_strings_offset", 0x1098355, "498bb7"),
         ("collected_strings_offset", 0x108E739, "488b98"),
         ("filename_offset", 0x9F3C13, "488d8e"),  # Native editor's site filename.
@@ -123,6 +137,10 @@ def validate(path):
         ("world_machines_end_offset", 0xD49FB6, "488b81"),
         ("world_model_data_offset", 0x108CFD0, "488b86"),
         ("world_model_data_end_offset", 0x1042049, "488bab"),
+        ("world_model_data_offset", 0xA1A295, "488b83"),  # Selected-machine editor metadata.
+        ("world_model_data_offset", 0xCF2436, "498b81"),  # Same array in the gameplay owner check.
+        ("placed_owned_offset", 0xA1AA8F, "0fb687"),  # Stock Owned checkbox reads this flag.
+        ("placed_owned_offset", 0xCF2441, "0fb680"),
         ("entry_ticks_offset", 0xD4A6EF, "8b91"),
         ("entry_target_offset", 0xD4A85C, "8b83"),
         ("editor_mode_offset", 0x10450C4, "80b9"),
@@ -157,6 +175,8 @@ def validate(path):
         (0xACA8B4, "488b8c24f00700004d89f84889da"),  # Inner toolbar keeps the native Site argument.
         (0xAAE0B7, "c744242800000000440fb6c6"),  # Stock row continues with another action.
         (0x98C73E, "84c00f85a20300008b842420050000"),  # Terrain switches on the post-hook event type.
+        (0x9091C1, "4c89e14c8b842488020500488b942470020500"),  # Site is the first argument to the load call.
+        (0xF6B678, "80bc2463020000000f85755b0000"),  # Native load branches to save apply only on resume.
         (0x11FC750, "486350044c89c9"), (0x11FC770, "48635004448b40084c89c9"),  # Local action arguments.
         (0xD4AFCD, "c783f05401000200000089b3ec540100"),  # Driver selects a controlled machine.
         (0xD4BA75, "89b084110000899080110000"),  # Passenger seat and target writes.
@@ -165,6 +185,8 @@ def validate(path):
         (0xEFCCF9, "498b4424084885c0744d4883f805"),  # Native site uses the same leading string for stock class.
         (0xCB9FE7, "83b9f054010002"), (0xCBA0C9, "8b8080110000c1e81f"),  # On foot, including passenger exit.
         (0x105F0B0, "48c70100000000"),  # Removal clears stable roster slots.
+        (0xD55073, "488b7e28"), (0xD550A8, "8b4640"), (0xD550C5, "0fb74644"),  # Order option and flags.
+        (0xD54875, "4883bc24d8000000000f8416010000"), (0xD5499A, "bdffffffff"),  # Empty option skips fitting.
         (0xCF01DA, "488b40" + f'{value("hitch_holder_virtual_offset"):02x}'),  # Native tow queries the live hitch holder.
         (0x1ACE750, "488d81f00f0000c3"), (0x1C09FD0, "488d8110f0ffffc3"),  # Eye and machine are distinct pointers.
         (0x105D472, "4c8b82" + struct.pack("<I", value("tow_parent_offset")).hex()),  # Removal checks the incoming parent.
@@ -183,9 +205,15 @@ def validate(path):
     image.call(0x12F5F4B, value("measure_rva"), 0x12F2980)
     image.call(0x12F5AF1, value("image_rva"), 0x12F2980)
     image.call(0x91CB2C, 0x8E82B0, 0x909040)
+    image.call(0x917BAA, 0xB0F850, 0x909040)  # Native profile saves credits and class records together.
+    image.call(0x918C78, 0xB0F850, 0x909040)  # Site exit uses the same serializer.
+    image.call(0xABA7B3, 0xA1A1F0, 0xAB9F90)  # Selected-machine info in the native selection panel.
+    image.call(0xA1AAB4, 0x18709A0, 0xA1A1F0)  # The native checkbox applies undoable placement edits.
+    image.call(0xF2F3B4, 0x6C09A0, 0xF2EC30)  # Resolve the editor's fitted attachment before writing its catalog ID.
     image.call(0x108EAF7, value("destroy_string_rva"), hooks[0x1090DCA])
     image.call(0x108EB35, value("delete_rva"), hooks[0x1090DCA])
     image.call(0x108CFDF, 0x1BCAB70, hooks[0x1090DCA])  # Copy the placed model's string into the save model slot.
+    image.call(0x108CFC7, value("saved_spawn_rva"), hooks[0x1090DCA])  # The collector writes the model key for a spawned slot.
     image.call(0x10939DB, 0x40CC30, hooks[0xF71224])  # Restore resolves that model slot by registry ID.
     image.call(0xCECDF9, value("removal_refusal_rva"), value("roster_tick_rva"))
     image.call(0x105030B, value("removal_group_rva"), value("removal_refusal_rva"))
@@ -205,6 +233,9 @@ def validate(path):
     image.call(0x105FA6E, value("removal_head_rva"), value("remove_vehicle_rva"))
     image.call(0x105FBA2, 0x1050DF0, value("remove_vehicle_rva"))  # Native seating/target cleanup.
     image.call(0x105FBAD, 0x105C580, value("remove_vehicle_rva"))
+    image.call(0x1066AD1, value("station_slot_rva"), 0x1066AB0)
+    image.call(0x1066B87, value("station_return_refusal_rva"), 0x1066AB0)
+    image.call(0x1050D51, value("vehicle_player_rva"), value("station_return_refusal_rva"))
     image.call(0x105F078, 0x1059F90, 0x105C580)  # Return machine to its native class pool.
     jump_table = 0x1D4A714
     for action, target in ((1, 0x11FC6DB), (8, 0x11FC750), (9, 0x11FC770)):

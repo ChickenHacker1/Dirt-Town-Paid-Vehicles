@@ -18,6 +18,9 @@ const Catalog& current_price_catalog(uintptr_t) { return quotes; }
 static bool purchasing_enabled;
 static std::map<std::string, int, std::less<>> purchases;
 static int purchase_calls;
+static int sale_calls;
+static bool deployed;
+static bool block_despawn;
 static int expected_dozer_price = 100000;
 static double balance = 120000;
 bool ownership_active(uintptr_t site) { return purchasing_enabled && site != 0; }
@@ -33,10 +36,19 @@ PurchaseResult buy_vehicle(uintptr_t site, std::string_view id, int price) {
     ++purchase_calls;
     return PurchaseResult::bought;
 }
-bool initialize_ownership(const MLApi&) { return false; }
-void enable_ownership() {}
-void observe_vehicle_entry_site(uintptr_t site) { assert(site == 1); }
-bool initialize_vehicle_cleanup(const MLApi&) { return true; }
+VehicleSaleResult vehicle_sale_status(uintptr_t site, std::string_view id, int) {
+    assert(site == 1 && id == "dozer" && owns_vehicle(site, id));
+    return block_despawn ? VehicleSaleResult::despawn_blocked : VehicleSaleResult::ready;
+}
+VehicleSaleResult sell_vehicle(uintptr_t site, std::string_view id, int price) {
+    assert(vehicle_sale_status(site, id, price) == VehicleSaleResult::ready);
+    assert(price == expected_dozer_price);
+    purchases.erase(std::string(id));
+    deployed = false;
+    balance += vehicle_sale_value(price);
+    ++sale_calls;
+    return VehicleSaleResult::sold;
+}
 
 namespace {
 constexpr ImU32 teal = IM_COL32(17, 155, 136, 255);
@@ -93,6 +105,16 @@ int stock_offer_match(const char*, const char*, size_t) { return 0; }
 bool stock_tab_pressed(const char*, uint64_t, uint8_t*, int) { return true; }
 void stock_tab_text(void*, int, uint64_t, const char*, float, ImU32) {}
 const char* stock_translate(const char* text) { return text; }
+float despawn_width;
+bool stock_despawn_button(const char*, const char*, int, int, uint64_t, uint64_t size,
+                          int, uintptr_t, int, uint16_t, const char*) {
+    despawn_width = unpack(size).x;
+    return false;
+}
+void stock_selection_copy(NativeSelection* selection, const char* key) {
+    selection->data = key;
+    selection->size = std::strlen(key);
+}
 
 std::vector<ImDrawVert> draw_vertices(const char* window = "##paid_vehicles_tabs") {
     const auto* strip = ImGui::FindWindowByName(window);
@@ -352,6 +374,47 @@ void draw_frame(int board, ImVec2 mouse, bool down, bool expect_custom, bool sho
     ImGui::Render();
 }
 
+void verify_station_sale() {
+    auto& io = ImGui::GetIO();
+    const auto draw = [&](const char* model, bool down, bool show_sell) {
+        io.AddMousePosEvent(615, 398);
+        io.AddMouseButtonEvent(0, down);
+        ImGui::NewFrame();
+        begin_vehicle_shop(1, 1, reinterpret_cast<uintptr_t>(boards[1]));
+        NativeSelection selection{};
+        copy_station_selection(&selection, model);
+        assert(!station_despawn_button("##despawn", "DESPAWN", 0, 0, pack({440, 380}),
+                                       pack({250, 36}), 0, 0, 0, 0, nullptr));
+        assert((despawn_width < 250) == show_sell);
+        assert(frame.has_sale_action == show_sell);
+        end_vehicle_shop();
+        ImGui::Render();
+    };
+    const auto click_sale = [&] {
+        draw("dozer", false, true);
+        draw("dozer", true, true);
+        draw("dozer", false, true);
+    };
+    boards[1][0x80] = 0;
+    purchases.emplace("dozer", expected_dozer_price);
+    deployed = true;
+    const auto proceeds = vehicle_sale_value(expected_dozer_price);
+    const auto before = balance;
+    block_despawn = true;
+    click_sale();
+    assert(!station_sale && deployed && balance == before);
+    block_despawn = false;
+    click_sale();
+    assert(station_sale && deployed && balance == before);
+    draw("feeder", false, false);
+    assert(!station_sale && deployed);
+    click_sale();
+    assert(station_sale && deployed);
+    click_sale();
+    assert(!station_sale && !deployed && !purchases.count("dozer") && balance == before + proceeds);
+    draw("dozer", false, false);
+}
+
 void verify_shop_filters(const station_ui::Tabs& tabs) {
     constexpr char grid[] = "##paid_vehicles_grid";
     const float s = tabs.scale;
@@ -547,6 +610,13 @@ void verify_shop_purchase_visuals() {
 }
 } // namespace
 
+EquipmentKind station_equipment_kind(std::string_view id) {
+    const auto row = std::find_if(std::begin(rows), std::end(rows), [id](const StationRow& item) {
+        return id == item.name;
+    });
+    return row == std::end(rows) ? EquipmentKind::none : station_row_kind(row->kind);
+}
+
 int main() {
     MLApi api{};
     api.ImGui = test_imgui;
@@ -561,6 +631,8 @@ int main() {
     original_tab = reinterpret_cast<void*>(&stock_tab_pressed);
     original_text = reinterpret_cast<void*>(&stock_tab_text);
     original_translate_tab = reinterpret_cast<void*>(&stock_translate);
+    original_selection_copy = reinterpret_cast<void*>(&stock_selection_copy);
+    original_despawn_button = reinterpret_cast<void*>(&stock_despawn_button);
     boards[0][0x80] = boards[1][0x80] = 1;
     boards[0][0x81] = boards[1][0x81] = 1;
 
@@ -653,9 +725,25 @@ int main() {
     assert(color_count(draw_vertices(quote_window), boxed_red) > 0);
     draw_frame(0, outside_purchase, false, true, true, -1, ImGuiKey_Enter, true);
     assert(!confirming_purchase && purchase_calls == 1 && purchases.count("dozer"));
+    deployed = true;
+    block_despawn = true;
     draw_frame(0, {100, 195}, false, true, true, -1, ImGuiKey_Enter, false);
+    assert(color_count(draw_vertices(quote_window), boxed_disabled_face) == 4);
     click({100, 195}, true);
-    assert(purchase_calls == 1);
+    assert(purchase_calls == 1 && sale_calls == 0 && !confirming_sale);
+    block_despawn = false;
+    click({100, 195}, true);
+    assert(confirming_sale && sale_calls == 0);
+    checkout_scale = 1.5;
+    click({100, 195}, true);
+    assert(!confirming_sale && sale_calls == 0 && purchases.count("dozer"));
+    expected_dozer_price = 150000;
+    click({100, 195}, true);
+    assert(confirming_sale && sale_calls == 0);
+    const auto before_sale = balance;
+    click({100, 195}, true);
+    assert(!confirming_sale && sale_calls == 1 && !purchases.count("dozer"));
+    assert(balance == before_sale + 112500 && !deployed);
     quotes.tuning = {};
     ++quotes.revision;
 
@@ -711,5 +799,7 @@ int main() {
 
     draw_frame(0, {100, 100}, false, true, true, 2);
     assert(visible_thumbnails.empty());
+    expected_dozer_price = 100000;
+    verify_station_sale();
     ImGui::DestroyContext();
 }

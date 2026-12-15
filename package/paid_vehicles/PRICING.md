@@ -1,8 +1,18 @@
 # Pricing tuning
 
-Open a saved local map in Dirt Town's site editor and select **Pricing** on the bottom toolbar. Check **Set** beside the fields this map should supply, enter the values, then choose **Save map pricing**. Unchecked fields follow the player's fallback mode. **Clear map values** unchecks every field, and **Cancel** discards the draft. Alt+V in gameplay opens the read-only price preview.
+Open a saved local map in Dirt Town's site editor and select **Pricing** on the bottom toolbar. Check **Set** beside the fields this map should supply, enter the values, then choose **Save**. Unchecked fields follow the player's fallback mode. **Clear map values** unchecks every field, and **Cancel** discards the draft. Alt+V in gameplay opens the read-only price preview.
+
+The editor's **Price preview** shows the loaded Shop catalog, including stock and modded vehicles, attachments, and trailers. Search by name or item ID. Select a row to enter a positive whole **Map price**, set its current quote as the map price, or clear it. Quotes update as you edit the draft. With **global only** selected, the editor previews draft weights with global fallback. Gameplay in that mode uses global weights for calculated prices.
+
+An exact map price takes priority in every player pricing mode. Keep **Honor external price overrides** checked to allow player, packaged, and equipment author prices for items without a map price. Clear it to price those items using the normal category baselines and applicable weights. Existing maps default to honoring external overrides. The editor stores this setting as `honor_external_prices` and the exact prices under `[equipment_prices]` in the map's pricing companion.
+
+When sharing a career-style map, ship its pricing companion and make its required equipment pack available. The map's exact prices match Shop item IDs, so keep IDs stable when updating the pack.
 
 The editor writes a versioned companion named `<map>.paid-vehicles.toml` beside `<map>.toml` under `Dirt Town/<profile>/sites/<map>/`. Keep both files together when copying a map to another profile. The companion stores only values authored for that map. The separately named `paid-vehicles.toml` in equipment mod folders sets exact prices for those items.
+
+Turn on **Map-only ownership** and save the pricing settings to use a separate fleet of vehicles, trailers, and attachments. The setting is saved as `map_only_ownership = true` in the companion file. It takes effect the next time the site loads and applies in all three player pricing modes. **Clear map values** clears only price weights.
+
+A new save starts with any vehicles the author marked **Owned** in their editor info panels and the attachments fitted to those vehicles. With **Map-only ownership** enabled, ownership is saved with the terrain and tied to the local profile and map folder name. Turning map-only ownership off uses the ordinary fleet in the player profile. Turning it back on restores the separate fleet from the terrain save.
 
 Paid Vehicles creates `mod_configs/paid_vehicles/tuning.toml` in the game installation on the first launch, or on the next launch if the file is missing. It starts with `"map first, global fallback"` and every control set to `1.0`. Edit it with a text editor and keep `mode` above `[tuning]`. Paid Vehicles preserves existing files, and older files that omit `mode` use the default mode. If a missing file cannot be created, Paid Vehicles logs the failure and uses map values with built-in defaults as the fallback.
 
@@ -41,7 +51,7 @@ The Shop, price preview, and equipment quotes used by Dynamic Missions resolve p
 
 Every control defaults to **1**, which gives the original prices. Component weights accept **0–10**. A weight of **0** uses the reference value for that component. Values above **1** amplify the effect of a measurement differing from its reference. Missing measurements keep their usual fallback. The overall multiplier accepts **0.01–10** and applies once to the final calculated price. Paid Vehicles keeps its existing rounding steps and bounds generated prices to positive whole currency amounts.
 
-Exact per-item prices use the entered amount. For mods, personal `[overrides.<mod_id>]` prices take priority, followed by packaged overrides, author sidecar prices, and author manifest prices. For stock equipment, personal `[vanilla]` prices take priority over packaged `[vanilla]` prices by native item ID. Category baselines under `[prices]` feed calculated prices. The package also accepts the legacy packaged vanilla anchors for modded dozer, loader, and excavator comparisons. Purchases already completed and native Materials prices use their existing values.
+When external prices are allowed, modded equipment checks personal `[overrides.<mod_id>]` first, followed by packaged overrides, author sidecar prices, and author manifest prices. Stock equipment checks personal `[vanilla]` prices before packaged `[vanilla]` prices by native item ID. Category baselines under `[prices]` feed calculated prices. With external overrides enabled, packaged vanilla prices can also provide reference values for modded dozers, loaders, and excavators.
 
 For reproducible CLI quotes, pass the optional global tuning file, native map file, and personal exact prices file to the preview executable. `--map` resolves the companion beside the supplied native map. To select a fallback mode for one run, pass any table value using the quoted `--mode` argument.
 

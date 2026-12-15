@@ -1,6 +1,6 @@
 name = "Paid Vehicles"
-version = "0.1.37"
-description = "Buy and dispatch vehicles, attachments, and trailers in the Forward Station."
+version = "0.2.26"
+description = "Buy and dispatch equipment and sell owned vehicles at the Forward Station."
 loader = "4.0.1"
 game = ["25c710534b58"]
 events = ["frame"]

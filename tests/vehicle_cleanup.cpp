@@ -5,6 +5,7 @@
 
 namespace {
 using namespace cleanup;
+using native_machines::dispatch_targets_offset;
 constexpr size_t slots = 12;
 enum class Connection { payload, attachment, tow_eye, carrier };
 struct Machine {
@@ -278,6 +279,25 @@ void verify_groups_and_refusals() {
     expect_message("removed 7 of 10");
     after_roster_tick(fixture.site(), false);
     assert(fixture.attempts.size() == 7 && fixture.machines[5] && fixture.machines[10]);
+}
+
+void verify_linked_removal() {
+    World fixture;
+    setup(fixture);
+    fixture.put(1, "dozer");
+    fixture.put(2, "dozer");
+    fixture.put(3, "trailer", true);
+    after_roster_tick(fixture.site(), false);
+
+    fixture.groups[1] = {3};
+    assert(!remove_stale_linked_vehicle(fixture.site(), 1));
+    assert(fixture.attempts.empty() && fixture.machines[1] && fixture.machines[3]);
+    fixture.groups[1].clear();
+    fixture.occupied[1] = true;
+    assert(!remove_stale_linked_vehicle(fixture.site(), 1));
+    fixture.occupied[1] = false;
+    assert(remove_stale_linked_vehicle(fixture.site(), 1));
+    assert(!fixture.machines[1] && fixture.machines[2] && fixture.machines[3]);
 }
 
 void verify_tow_cleanup() {
@@ -578,10 +598,12 @@ uint64_t gameplay_session_token(uintptr_t site) {
 }
 
 bool ownership_active(uintptr_t site) { return gameplay_session_token(site) && world->ownership; }
+void track_linked_vehicles(uintptr_t) noexcept {}
 
 int main() {
     verify_scope_and_changes();
     verify_groups_and_refusals();
+    verify_linked_removal();
     verify_tow_cleanup();
     verify_confirmation();
     std::puts("Station cleanup verified: owned and unlisted equipment, attached and loose buckets, native groups, and station protection.");

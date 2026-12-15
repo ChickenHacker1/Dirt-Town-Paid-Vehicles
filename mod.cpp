@@ -5,11 +5,15 @@
 #include "native_build.hpp"
 #include "native_site.hpp"
 #include "ownership.hpp"
+#include "pricing_editor.hpp"
+#include "register_runs.hpp"
 #include "station.hpp"
 #include "vehicle_cleanup.hpp"
 #include "vehicle_entry.hpp"
 #include "framework/gui/gui.hpp"
 #include "framework/session_log.hpp"
+#include "framework/site_register.hpp"
+#include "framework/release_features.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -24,7 +28,28 @@ static bool failed;
 static bool prices_loaded;
 static const char* mod = "paid_vehicles";
 
-bool initialize_pricing_editor(const MLApi& api);
+static framework::site_register::GroupKeys register_groups(const fs::path& path) {
+    framework::site_register::GroupKeys groups;
+    try {
+        const auto local = pricing_site::local_map(path, pricing_site::local_root());
+        if (!local.empty()) {
+            std::vector<std::string> warnings;
+            const auto pricing = read_map_pricing(map_pricing_path(local), warnings);
+            if (pricing.editable && pricing.map_only_ownership) groups.vehicles = pricing.ownership_group;
+        }
+    } catch (const std::exception&) {}
+    using GetCashGroup = int32_t (*)(const wchar_t*, const char*, char*, size_t);
+    auto cash = GetModuleHandleW(L"cash_control.dll");
+    if (!cash) cash = GetModuleHandleW(L"cash_control.1.dll");
+    const auto get_group = cash ? reinterpret_cast<GetCashGroup>(GetProcAddress(cash, "CCGetRegisterGroup")) : nullptr;
+    char key[96]{};
+    if (get_group && get_group(path.c_str(), groups.vehicles.c_str(), key, sizeof(key))) groups.cash = key;
+    return groups;
+}
+
+extern "C" __declspec(dllexport) int32_t PVShowsRegisterGroups() {
+    return framework::release_features::linked_maps && framework::site_register::available();
+}
 
 struct PricingPaths {
     fs::path packaged, personal, global, map;
@@ -101,6 +126,15 @@ static PricingPaths pricing_paths(const fs::path& filename) {
     return paths;
 }
 
+EditorPricing load_editor_pricing(const fs::path& map) {
+    const auto paths = pricing_paths(map);
+    std::vector<std::string> warnings;
+    const auto global = read_global_pricing(paths.global, warnings);
+    for (const auto& warning : warnings)
+        framework::log(LogLevel::warning, "pricing editor", "%s", warning.c_str());
+    return {EquipmentPricing(paths.roots, paths.packaged, paths.personal), global};
+}
+
 static void publish_catalog(Catalog next) {
     next.revision = catalog.revision + 1;
     catalog = std::move(next);
@@ -124,8 +158,8 @@ static const Catalog& reload_catalog(uintptr_t site, fs::path filename) {
         const auto& paths = source.paths;
         std::vector<std::string> warnings;
         const auto global = read_global_pricing(paths.global, warnings);
-        const auto map = global.mode == PricingMode::global_only ? MapPricing{} : read_map_pricing(paths.map, warnings);
-        auto next = scan(paths.roots, paths.packaged, paths.personal, resolve_price_tuning(global, map.fields));
+        const auto map = read_map_pricing(paths.map, warnings);
+        auto next = scan(paths.roots, paths.packaged, paths.personal, resolve_price_tuning(global, map.fields), map.equipment);
         next.warnings.insert(next.warnings.end(), warnings.begin(), warnings.end());
         publish_catalog(std::move(next));
     } catch (const std::exception& e) {
@@ -257,8 +291,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         module = instance;
         api = MLBind();
         if (api && native_build::supported(*api)) {
-            framework::start_session_log(*api, mod, "0.1.37");
+            framework::start_session_log(*api, mod, "0.2.26");
             initialize_global_pricing();
+            if constexpr (framework::release_features::linked_maps) {
+                if (!framework::site_register::initialize(*api, mod, &register_groups, [] { return true; }))
+                    framework::log(LogLevel::error, "startup", "Paid Vehicles Site Register markers are unavailable");
+            }
             const bool subscribed = api->engine ? framework::gui::subscribe_frame(*api, mod, frame) :
                 api->HookCall(mod, 0x9121F6, 0xCE8D00, reinterpret_cast<void*>(&draw_with_price_catalog),
                               &original_hud) != 0;
@@ -266,6 +304,10 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
                 framework::log(LogLevel::error, "startup", "Price catalog frame event unavailable");
             const bool save_ready = initialize_ownership(*api);
             initialize_station_preview(*api, save_ready);
+            if constexpr (framework::release_features::linked_maps) {
+                if (ownership_enabled() && !initialize_linked_save_register(*api))
+                    framework::log(LogLevel::error, "startup", "Linked saves cannot be selected from the Site Register");
+            }
             initialize_vehicle_market(*api, &current_price_catalog);
             if (!initialize_vehicle_entry(*api))
                 framework::log(LogLevel::error, "startup", "Vehicle entry hooks unavailable");

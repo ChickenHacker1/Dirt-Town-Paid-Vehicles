@@ -56,7 +56,7 @@ bool entry_allowed(uintptr_t site, size_t index, bool notify) noexcept {
     try {
         switch (station_equipment_kind(id)) {
         case EquipmentKind::vehicle:
-            if (effective_access(*session, id)) return true;
+            if (!stale_linked_vehicle(site, index) && effective_access(*session, id)) return true;
             if (notify && loader->Toast) {
                 const auto now = GetTickCount64();
                 if (now >= session->next_denial_notice) {

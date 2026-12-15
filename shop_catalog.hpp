@@ -21,3 +21,4 @@ struct EquipmentOffer {
 };
 
 std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes);
+std::string format_shop_price(int value, int cents = 0);

@@ -64,6 +64,40 @@ private:
     bool blocks_pointer_;
 };
 
+// End the scrolling body before drawing a one-row footer in the parent panel.
+class PanelBody {
+public:
+    explicit PanelBody(const char* id)
+        : visible_(ImGui::BeginChild(id, {0.f, -ImGui::GetFrameHeightWithSpacing()},
+                                    ImGuiChildFlags_NavFlattened, ImGuiWindowFlags_NoBackground)) {}
+
+    ~PanelBody() { ImGui::EndChild(); }
+
+    PanelBody(const PanelBody&) = delete;
+    PanelBody& operator=(const PanelBody&) = delete;
+
+    explicit operator bool() const { return visible_; }
+
+private:
+    bool visible_;
+};
+
+struct FooterActions {
+    bool left;
+    bool right;
+};
+
+inline FooterActions footer_buttons(const char* left_label, const char* right_label, bool left_enabled = true) {
+    const float right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+    const float right_width = ImGui::CalcTextSize(right_label, nullptr, true).x + 2.f * ImGui::GetStyle().FramePadding.x;
+    ImGui::BeginDisabled(!left_enabled);
+    const bool left = ImGui::Button(left_label);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right_edge - right_width));
+    return {left, ImGui::Button(right_label)};
+}
+
 // Check after drawing the controls. The caller can block on freshly opened
 // panels or during the tool's activation frame.
 inline bool viewport_accepts_pointer(const ImGuiViewport& viewport, bool blocked) {
