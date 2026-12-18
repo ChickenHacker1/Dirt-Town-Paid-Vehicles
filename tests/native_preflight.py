@@ -50,7 +50,8 @@ def validate(path):
     image = Image(path)
     source = "\n".join((ROOT / name).read_text(encoding="utf-8-sig") for name in (
         "native_build.hpp", "native_site.hpp", "pricing_editor.cpp", "mod.cpp", "station.cpp", "shop.cpp", "ownership.cpp",
-        "vehicle_entry.cpp", "vehicle_cleanup.cpp", "native_machines.hpp", "framework/station_catalog.hpp", "register_runs.cpp"))
+        "vehicle_entry.cpp", "vehicle_cleanup.cpp", "native_machines.hpp", "framework/station_catalog.hpp", "register_runs.cpp",
+        "new_save.cpp"))
 
     def value(name):
         if name.startswith("0x"):
@@ -85,24 +86,38 @@ def validate(path):
         raise ValueError("The audited call sites differ from the module's registrations")
     for address, function in hooks.items():
         image.call(address, function, callers[address])
+    # Shared New Save Settings hooks also used by the Cash Control host.
+    for address, function, caller in (
+        (0x8EB689, 0x1294410, 0x8EB650),
+        (0x1297E57, 0x127E210, 0x1294410),
+        (0x129687F, 0x127E210, 0x1294410),
+        (0x1296295, 0x12793C0, 0x1294410),
+        (0x930614, 0x909040, 0x91F850),
+    ):
+        image.call(address, function, caller)
     image.call(0x1297E3F, 0x1280CF0, 0x1294410)  # Site Register list with its native path rows.
     image.call(0x1281D03, 0x183F930, 0x1280CF0)  # Site Register row names in both native layouts.
     image.call(0x12824D0, 0x183F930, 0x1280CF0)
+    image.call(value("read_site_file_call_rva"), value("read_site_file_rva"), 0x91F850)
     image.match(0x1284788, bytes.fromhex("486380200100004869f8d0000000"))
     image.match(0x128541A, bytes.fromhex("4869dba80000004c01fb"))
 
     for name, signature in (
-        ("catalog_rva", "prologue"), ("image_rva", "image_prologue"),
+        ("catalog_rva", "prologue"), ("visible_rva", "visible_prologue"), ("image_rva", "image_prologue"),
         ("measure_rva", "measure_prologue"), ("station_slot_rva", "station_slot_prologue"),
         ("station_return_refusal_rva", "station_return_refusal_prologue"),
         ("find_rva", "find_prologue"), ("insert_rva", "insert_prologue"),
         ("append_rva", "append_prologue"), ("destroy_string_rva", "destroy_prologue"),
+        ("read_site_file_call_rva", "read_site_file_call"), ("release_site_file_rva", "release_site_file_prologue"),
         ("delete_rva", "delete_prologue"),
         ("next_node_rva", "next_node_prologue"), ("previous_node_rva", "previous_node_prologue"),
         ("unlink_node_rva", "unlink_prologue"),
         ("editor_button_rva", "button_prologue"), ("push_editor_style_rva", "push_style_prologue"),
         ("pop_editor_style_rva", "pop_style_prologue"),
         ("driver_rva", "driver_prologue"), ("passenger_rva", "passenger_prologue"),
+        ("spawn_vehicle_rva", "spawn_vehicle_prologue"), ("release_spawn_result_rva", "release_spawn_result_prologue"),
+        ("excavator_tool_rva", "excavator_tool_prologue"), ("work_tool_rva", "work_tool_prologue"),
+        ("fit_excavator_tool_rva", "fit_excavator_tool_prologue"),
         ("cycle_candidate_rva", "cycle_candidate_prologue"), ("timed_entry_rva", "timed_entry_prologue"),
         ("roster_tick_rva", "roster_tick_prologue"), ("walking_rva", "walking_prologue"),
         ("placed_model_rva", "placed_model_prologue"),
@@ -118,6 +133,16 @@ def validate(path):
         if not match:
             raise ValueError(f"Missing native signature {signature}")
         image.match(value(name), bytes(int(byte.strip(), 16) for byte in match[1].split(",")))
+    # Native save restore spawns a separate tool and pins it to the exact vehicle.
+    image.call(0x1099329, value("spawn_vehicle_rva"), 0x1092A30)
+    image.call(0x1099360, value("excavator_tool_rva"), 0x1092A30)
+    image.call(0x1099372, value("fit_excavator_tool_rva"), 0x1092A30)
+    image.call(0x109BE65, value("work_tool_rva"), 0x1092A30)
+    image.match(0x109BE57, b"\x48\x8b\x78" + bytes([value("fit_work_tool_virtual_offset")]))
+    image.match(0x109BE7D, b"\x48\x8d\x93" + struct.pack("<I", value("physics_world_offset")))
+    image.match(0x1056BA5, b"\x48\x83\xb8" + struct.pack("<I", value("excavator_payload_offset")) + b"\x00")
+    image.match(0x10568DB, b"\x48\x8b\x40" + bytes([value("hitch_holder_virtual_offset")]))
+    image.match(0xF3F26C, bytes.fromhex("c5fa1005cc8ddf00c53a59c0"))  # Loader spawn converts yaw from degrees.
     image.match(value("copy_size_rva"), bytes.fromhex("41b840040000"))  # 34 stock rows
 
     for name, rva, opcode in (
@@ -143,6 +168,8 @@ def validate(path):
         ("placed_owned_offset", 0xCF2441, "0fb680"),
         ("entry_ticks_offset", 0xD4A6EF, "8b91"),
         ("entry_target_offset", 0xD4A85C, "8b83"),
+        ("controlled_machine_offset", 0xD4AFD7, "89b3"),
+        ("control_mode_offset", 0xD4AFCD, "c783"),
         ("editor_mode_offset", 0x10450C4, "80b9"),
         ("read_only_world_offset", 0x10450CD, "80b9"),
         ("dispatch_pending_offset", 0x1066AD8, "4883bb"),

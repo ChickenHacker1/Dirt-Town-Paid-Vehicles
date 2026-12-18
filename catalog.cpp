@@ -36,8 +36,7 @@ static toml::table read_optional(const fs::path& path, std::vector<std::string>&
     return {};
 }
 
-std::vector<AuthoredStarter> read_authored_starters(const fs::path& map) {
-    const auto definition = read(map);
+static std::vector<AuthoredStarter> authored_starters(const toml::table& definition) {
     const auto* recipe = definition["recipe"].as_array();
     if (!recipe) return {};
     std::map<std::string, std::string, std::less<>> starters;
@@ -58,6 +57,14 @@ std::vector<AuthoredStarter> read_authored_starters(const fs::path& map) {
     result.reserve(starters.size());
     for (auto& [machine, attachment] : starters) result.push_back({machine, std::move(attachment)});
     return result;
+}
+
+std::vector<AuthoredStarter> read_authored_starters(const fs::path& map) {
+    return authored_starters(read(map));
+}
+
+std::vector<AuthoredStarter> parse_authored_starters(std::string_view text) {
+    return authored_starters(toml::parse(text));
 }
 
 static std::optional<int> exact_price(toml::node_view<const toml::node> value, std::string_view source,
@@ -167,11 +174,20 @@ MapPricing read_map_pricing(const fs::path& path, std::vector<std::string>& warn
         const auto ownership = settings["map_only_ownership"];
         if (ownership && !ownership.is_boolean())
             throw std::runtime_error("map_only_ownership must be true or false");
+        const auto restrict_entry = settings["restrict_unowned_vehicle_access"];
+        if (restrict_entry && !restrict_entry.is_boolean())
+            throw std::runtime_error("restrict_unowned_vehicle_access must be true or false");
         const auto external = settings["honor_external_prices"];
         if (external && !external.is_boolean())
             throw std::runtime_error("honor_external_prices must be true or false");
 
         MapPricing result{read_price_fields(settings, path, warnings), true, ownership.value_or(false)};
+        result.restrict_unowned_vehicle_access = restrict_entry.value_or(false);
+        if (const auto resale = settings["resale_percentage"]) {
+            const auto value = resale.value_exact<int64_t>();
+            if (value && valid_resale_percentage(*value)) result.resale_percentage = static_cast<int>(*value);
+            else warnings.push_back(path.u8string() + ": resale_percentage must be a whole number from 0 to 100");
+        }
         if (const auto group = settings["ownership_group"]) {
             const auto id = group.value_exact<std::string>();
             if (!id || !valid_ownership_group(*id) || !result.map_only_ownership)
@@ -200,6 +216,8 @@ MapPricing read_map_pricing(const fs::path& path, std::vector<std::string>& warn
 }
 
 void save_map_pricing(const fs::path& path, const MapPricing& pricing) {
+    if (!valid_resale_percentage(pricing.resale_percentage))
+        throw std::runtime_error("Resale percentage must be a whole number from 0 to 100");
     if (!pricing.ownership_group.empty() &&
         (!pricing.map_only_ownership || !valid_ownership_group(pricing.ownership_group)))
         throw std::runtime_error("Invalid ownership group");
@@ -223,6 +241,9 @@ void save_map_pricing(const fs::path& path, const MapPricing& pricing) {
         stream.imbue(std::locale::classic());
         stream << "version = 1\n";
         if (pricing.map_only_ownership) stream << "map_only_ownership = true\n";
+        if (pricing.restrict_unowned_vehicle_access) stream << "restrict_unowned_vehicle_access = true\n";
+        if (pricing.resale_percentage != default_resale_percentage)
+            stream << "resale_percentage = " << pricing.resale_percentage << '\n';
         if (!pricing.ownership_group.empty()) stream << "ownership_group = \"" << pricing.ownership_group << "\"\n";
         if (!pricing.equipment.honor_external) stream << "honor_external_prices = false\n";
         stream << "\n[tuning]\n" << std::setprecision(std::numeric_limits<double>::max_digits10);
@@ -783,10 +804,12 @@ static std::optional<Quote> price_item(const ItemPricing& definition, const Pric
     const auto& item = definition.item;
     const auto& kind = definition.kind;
     const auto group = vehicle_category(kind, definition.name);
+    const auto default_attachment = item["bracket"]["start"].value_or(std::string{});
     if (const auto price = rules.price(definition.id))
-        return Quote{definition.mod, definition.id, definition.name, "map price", group, *price};
+        return Quote{definition.mod, definition.id, definition.name, "map price", group, *price, default_attachment};
     if (rules.honor_external && definition.external_price)
-        return Quote{definition.mod, definition.id, definition.name, definition.external_basis, group, *definition.external_price};
+        return Quote{definition.mod, definition.id, definition.name, definition.external_basis, group,
+                     *definition.external_price, default_attachment};
 
     std::string basis = kind;
     int price = rules.honor_external ? definition.reference_price.value_or(definition.baseline) : definition.baseline;
@@ -825,7 +848,8 @@ static std::optional<Quote> price_item(const ItemPricing& definition, const Pric
             basis += " + drivetrain";
         }
     }
-    return Quote{definition.mod, definition.id, definition.name, std::move(basis), group, automatic_price(price, tuning)};
+    return Quote{definition.mod, definition.id, definition.name, std::move(basis), group, automatic_price(price, tuning),
+                 default_attachment};
 }
 
 EquipmentPricing::EquipmentPricing(const std::vector<fs::path>& roots, const fs::path& prices,

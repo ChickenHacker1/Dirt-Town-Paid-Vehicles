@@ -52,11 +52,12 @@ int32_t visit_vehicles(uintptr_t site, PVVehicleOfferVisitor visitor, void* user
             return PV_OWNERSHIP_UNAVAILABLE;
         const auto& prices = read_prices(site);
         if (!prices.available) return PV_OWNERSHIP_UNAVAILABLE;
-        for (const auto& vehicle : shop_offers(station, stock_count, prices)) {
-            if (vehicle.kind != EquipmentKind::vehicle || !framework::valid_station_item_id(vehicle.id)) continue;
+        for (const auto& vehicle : shop_offers(station, stock_count, prices, &station_equipment_dispatchable)) {
+            if (vehicle.kind != EquipmentKind::vehicle || !vehicle.dispatchable ||
+                !framework::valid_station_item_id(vehicle.id)) continue;
             const bool owned = owns_vehicle(site, vehicle.id);
             const PVVehicleOffer offer{vehicle.id.c_str(), vehicle.category.c_str(), vehicle.price,
-                                       owned, !owned && vehicle.price > 0 && *balance >= vehicle.price, vehicle.stock};
+                                       owned, !owned && can_afford_vehicle(*balance, vehicle.price), vehicle.stock};
             visitor(&offer, user);
         }
         return PV_VISIT_OK;
@@ -70,6 +71,8 @@ constexpr PVOwnershipApi ownership_api{PV_OWNERSHIP_API_V1, sizeof(PVOwnershipAp
 constexpr PVVehicleAccessApi access_api{PV_VEHICLE_ACCESS_API_V1, sizeof(PVVehicleAccessApi),
     [](uintptr_t site, const char* id) { return get_vehicle_entry_access(site, catalog_id(id)); },
     [](uintptr_t site, const char* id, int32_t rule) { return set_vehicle_entry_access(site, catalog_id(id), rule); }};
+constexpr PVPlacedVehicleApi placed_api{PV_PLACED_VEHICLE_API_V1, sizeof(PVPlacedVehicleApi),
+    &placed_vehicle_api_available, &validate_placed_vehicle, &spawn_placed_vehicle, &set_placed_vehicle_access};
 } // namespace
 
 void initialize_vehicle_market(const MLApi& api, const Catalog& (*prices)(uintptr_t)) {
@@ -84,4 +87,8 @@ extern "C" __declspec(dllexport) const PVOwnershipApi* PVGetOwnershipApi(uint32_
 
 extern "C" __declspec(dllexport) const PVVehicleAccessApi* PVGetVehicleAccessApi(uint32_t version) {
     return version == PV_VEHICLE_ACCESS_API_V1 ? &access_api : nullptr;
+}
+
+extern "C" __declspec(dllexport) const PVPlacedVehicleApi* PVGetPlacedVehicleApi(uint32_t version) {
+    return version == PV_PLACED_VEHICLE_API_V1 ? &placed_api : nullptr;
 }

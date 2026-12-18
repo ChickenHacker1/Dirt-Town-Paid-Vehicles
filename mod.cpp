@@ -4,6 +4,7 @@
 #include "catalog.hpp"
 #include "native_build.hpp"
 #include "native_site.hpp"
+#include "new_save.hpp"
 #include "ownership.hpp"
 #include "pricing_editor.hpp"
 #include "register_runs.hpp"
@@ -26,6 +27,7 @@ static size_t current;
 static bool visible;
 static bool failed;
 static bool prices_loaded;
+static fs::path global_tuning_path;
 static const char* mod = "paid_vehicles";
 
 static framework::site_register::GroupKeys register_groups(const fs::path& path) {
@@ -67,6 +69,7 @@ struct CatalogSource {
     fs::path filename;
     PricingPaths paths;
     std::array<FileStamp, 4> stamps;
+    std::optional<PriceTuning> save_tuning;
 };
 static CatalogSource source;
 
@@ -96,7 +99,8 @@ static fs::path pricing_config_directory(const fs::path& game_dir) {
 
 static void initialize_global_pricing() noexcept {
     try {
-        create_default_global_pricing(pricing_config_directory(game_directory()) / "tuning.toml");
+        global_tuning_path = pricing_config_directory(game_directory()) / "tuning.toml";
+        create_default_global_pricing(global_tuning_path);
     } catch (const std::exception& error) {
         framework::log(LogLevel::warning, "pricing", "Unable to create mod_configs/paid_vehicles/tuning.toml: %s",
                        error.what());
@@ -112,7 +116,7 @@ static PricingPaths pricing_paths(const fs::path& filename) {
     const auto profiles = pricing_site::local_root();
     const auto map = pricing_site::local_map(filename, profiles);
     PricingPaths paths{fs::path(file).parent_path() / "prices.toml", config / "prices.toml",
-                       config / "tuning.toml", map_pricing_path(map), {}};
+                       config / "tuning.toml", pricing_site::site_pricing_path(filename), {}};
     if (!map.empty()) {
         const auto mods = map.parent_path().parent_path().parent_path() / "mods";
         if (fs::is_directory(mods)) paths.roots.push_back(mods);
@@ -152,6 +156,7 @@ static const Catalog& reload_catalog(uintptr_t site, fs::path filename) {
     source = {};
     source.site = site;
     source.filename = std::move(filename);
+    if (const auto* saved = saved_price_tuning(site)) source.save_tuning = *saved;
     try {
         source.paths = pricing_paths(source.filename);
         source.stamps = pricing_stamps(source.paths);
@@ -159,7 +164,8 @@ static const Catalog& reload_catalog(uintptr_t site, fs::path filename) {
         std::vector<std::string> warnings;
         const auto global = read_global_pricing(paths.global, warnings);
         const auto map = read_map_pricing(paths.map, warnings);
-        auto next = scan(paths.roots, paths.packaged, paths.personal, resolve_price_tuning(global, map.fields), map.equipment);
+        const auto tuning = source.save_tuning ? *source.save_tuning : resolve_price_tuning(global, map.fields);
+        auto next = scan(paths.roots, paths.packaged, paths.personal, tuning, map.equipment);
         next.warnings.insert(next.warnings.end(), warnings.begin(), warnings.end());
         publish_catalog(std::move(next));
     } catch (const std::exception& e) {
@@ -185,8 +191,11 @@ const Catalog& refresh_price_catalog(uintptr_t site) {
 
 const Catalog& current_price_catalog(uintptr_t site) {
     const auto filename = catalog_site(site);
+    const auto* saved = saved_price_tuning(site);
+    const bool tuning_changed = saved ? !source.save_tuning || saved->values != source.save_tuning->values
+                                      : source.save_tuning.has_value();
     if (!prices_loaded || site != source.site || filename != source.filename ||
-        pricing_stamps(source.paths) != source.stamps)
+        tuning_changed || pricing_stamps(source.paths) != source.stamps)
         return reload_catalog(site, filename);
     return catalog;
 }
@@ -291,7 +300,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         module = instance;
         api = MLBind();
         if (api && native_build::supported(*api)) {
-            framework::start_session_log(*api, mod, "0.2.26");
+            framework::start_session_log(*api, mod, "0.3.13");
             initialize_global_pricing();
             if constexpr (framework::release_features::linked_maps) {
                 if (!framework::site_register::initialize(*api, mod, &register_groups, [] { return true; }))
@@ -304,12 +313,13 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
                 framework::log(LogLevel::error, "startup", "Price catalog frame event unavailable");
             const bool save_ready = initialize_ownership(*api);
             initialize_station_preview(*api, save_ready);
+            if (vehicle_save_settings_available()) configure_vehicle_new_save(*api, global_tuning_path, &load_editor_pricing);
             if constexpr (framework::release_features::linked_maps) {
                 if (ownership_enabled() && !initialize_linked_save_register(*api))
                     framework::log(LogLevel::error, "startup", "Linked saves cannot be selected from the Site Register");
             }
             initialize_vehicle_market(*api, &current_price_catalog);
-            if (!initialize_vehicle_entry(*api))
+            if (!initialize_vehicle_entry(*api, &current_price_catalog))
                 framework::log(LogLevel::error, "startup", "Vehicle entry hooks unavailable");
             if (!initialize_pricing_editor(*api))
                 framework::log(LogLevel::error, "startup", "Map pricing editor hooks unavailable");

@@ -213,15 +213,20 @@ int denial_toasts;
 int exit_calls;
 int passenger_seat = -1;
 size_t seated = SIZE_MAX;
+bool refuse_native_driver;
 
-void native_drive(uintptr_t, size_t index) {
+void native_drive(uintptr_t site, size_t index) {
+    if (refuse_native_driver) return;
+    *reinterpret_cast<int32_t*>(site + entry::controlled_machine_offset) = static_cast<int32_t>(index);
+    *reinterpret_cast<int32_t*>(site + entry::control_mode_offset) = 2;
     seated = index;
     ++world_transitions;
 }
 
-void native_board(uintptr_t site, size_t index, int seat) {
+void native_board(uintptr_t, size_t index, int seat) {
     passenger_seat = seat;
-    native_drive(site, index);
+    seated = index;
+    ++world_transitions;
 }
 
 void native_timed(uintptr_t site) {
@@ -230,13 +235,35 @@ void native_timed(uintptr_t site) {
     else ++world_transitions;
 }
 
-void native_exit() {
+void native_exit(uintptr_t site) {
+    *reinterpret_cast<int32_t*>(site + entry::controlled_machine_offset) = -1;
+    *reinterpret_cast<int32_t*>(site + entry::control_mode_offset) = 0;
     seated = SIZE_MAX;
     passenger_seat = -1;
     ++exit_calls;
 }
 
+void verify_default_delivery_equipment() {
+    static Catalog catalog;
+    catalog.entries = {
+        {"tool_pack", "workshop_loader", "Loader", "test", "loader", 1, "workshop_bucket"},
+        {"tool_pack", "empty_loader", "Empty loader", "test", "loader", 1, "none"},
+        {"tool_pack", "ambiguous", "Loader", "test", "loader", 1, "workshop_bucket"},
+        {"other_pack", "ambiguous", "Loader", "test", "loader", 1, "other_bucket"},
+    };
+    entry::equipment_catalog = +[](uintptr_t) -> const Catalog& { return catalog; };
+    assert(entry::default_attachment(0, "large_loader") == "large_bucket");
+    assert(entry::default_attachment(0, "excavator") == "excavator_bucket");
+    assert(entry::default_attachment(0, "workshop_loader") == "workshop_bucket");
+    assert(entry::default_attachment(0, "empty_loader").empty());
+    assert(entry::default_attachment(0, "ambiguous").empty());
+    assert(entry::default_attachment(0, "hauler").empty());
+    assert(entry::default_attachment(0, "dozer").empty());
+    entry::equipment_catalog = nullptr;
+}
+
 void verify_vehicle_entry(const PVOwnershipApi& ownership) {
+    verify_default_delivery_equipment();
     Site world, other;
     const auto site = world.address();
     world.balance() = 10000;
@@ -258,6 +285,10 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
 
     MLApi fixture_api{};
     fixture_api.Toast = [](const char* text) { assert(std::strstr(text, "access")); ++denial_toasts; };
+    fixture_api.MachineName = [](uintptr_t machine, char* name, int capacity) {
+        const auto text = reinterpret_cast<const char*>(reinterpret_cast<const uintptr_t*>(machine)[1]);
+        return strcpy_s(name, static_cast<size_t>(capacity), text) == 0 ? 1 : 0;
+    };
     entry::loader = &fixture_api;
     for (auto& original : entry::original_driver) original = reinterpret_cast<void*>(&native_drive);
     const auto native_candidate = +[](uintptr_t, size_t index) { return index < 3; };
@@ -278,6 +309,9 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
     std::thread off_thread([&] { assert(access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_UNAVAILABLE); });
     off_thread.join();
 
+    assert(access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_ALLOWED);
+    assert(ownership.get_owned(site, "dozer") == PV_OWNERSHIP_UNOWNED);
+    vehicle_entry_session(site)->restrict_unowned = true;
     assert(access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_DENIED);
     assert(access->get_access(site, "bucket") == PV_VEHICLE_ACCESS_UNKNOWN_MODEL);
     assert(access->get_access(site, nullptr) == PV_VEHICLE_ACCESS_UNKNOWN_MODEL);
@@ -291,6 +325,30 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
            !entry::cycle_candidate<2>(site, 0));
     assert(!world_transitions && seated == SIZE_MAX && denial_toasts == 1);
 
+    const auto* placed = PVGetPlacedVehicleApi(PV_PLACED_VEHICLE_API_V1);
+    assert(placed && placed->version == PV_PLACED_VEHICLE_API_V1 && placed->size == sizeof(*placed));
+    assert(!PVGetPlacedVehicleApi(0) && placed->available(site) && !placed->available(other.address()));
+    std::array<uintptr_t, 2> loaned{0, reinterpret_cast<uintptr_t>("mission_cat")};
+    std::array<uintptr_t, 2> ordinary{0, reinterpret_cast<uintptr_t>("ordinary_cat")};
+    objects[1] = reinterpret_cast<uintptr_t>(loaned.data());
+    objects[2] = reinterpret_cast<uintptr_t>(ordinary.data());
+    metadata[2] = metadata[1];
+    world.at<int>(entry::terrain_rect_offset + 8) = 128;
+    world.at<int>(entry::terrain_rect_offset + 12) = 128;
+    world.at<float>(entry::terrain_cell_size_offset) = 1.f;
+    assert(placed->validate(site, "cat285xe", "mission_cat", 0, 0.f, 0.f, 0.f) == PV_PLACED_VEHICLE_OK);
+    assert(placed->validate(site, "cat285xe", "mission_cat", 1, -1.f, 0.f, 0.f) == PV_PLACED_VEHICLE_INVALID);
+    assert(placed->spawn(site, "cat285xe", "mission_cat", 48.f, 88.f, 0.f) == PV_PLACED_VEHICLE_OK);
+    assert(placed->spawn(site, "dozer", "mission_cat", 48.f, 88.f, 0.f) == PV_PLACED_VEHICLE_INVALID);
+    assert(placed->set_access(site, "cat285xe", "missing_cat", PV_VEHICLE_ACCESS_FORCE_ALLOW) == PV_PLACED_VEHICLE_MISSING);
+    assert(placed->set_access(site, "cat285xe", "mission_cat", PV_VEHICLE_ACCESS_FORCE_ALLOW) == PV_PLACED_VEHICLE_OK);
+    assert(entry::cycle_candidate<2>(site, 1) && !entry::cycle_candidate<2>(site, 2));
+    assert(ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
+    assert(placed->set_access(site, "cat285xe", "mission_cat", PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP) == PV_PLACED_VEHICLE_OK);
+    assert(!entry::cycle_candidate<2>(site, 1) && !entry::cycle_candidate<2>(site, 2));
+    objects[1] = objects[2] = reinterpret_cast<uintptr_t>(machine.data());
+    metadata[2] = reinterpret_cast<uintptr_t>(&ids[2]);
+
     assert(access->set_access(site, "cat285xe", PV_VEHICLE_ACCESS_FORCE_ALLOW) == PV_VEHICLE_ACCESS_ALLOWED);
     assert(ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
     assert(access->get_access(site, "loaded_tractor") == PV_VEHICLE_ACCESS_DENIED);
@@ -302,7 +360,7 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
 
     assert(access->set_access(site, "cat285xe", PV_VEHICLE_ACCESS_FORCE_DENY) == PV_VEHICLE_ACCESS_DENIED);
     assert(seated == 1 && passenger_seat == 2);
-    native_exit();
+    native_exit(site);
     entry::enter_passenger(site, 1, 2);
     assert(seated == SIZE_MAX && world_transitions == 1 && exit_calls == 1);
     assert(access->set_access(site, "cat285xe", PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP) == PV_VEHICLE_ACCESS_DENIED);
@@ -311,7 +369,7 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
     assert(seated == 0 && world_transitions == 2);
     assert(access->set_access(site, "dozer", PV_VEHICLE_ACCESS_FORCE_DENY) == PV_VEHICLE_ACCESS_DENIED);
     assert(ownership.get_owned(site, "dozer") == PV_OWNERSHIP_OWNED);
-    native_exit();
+    native_exit(site);
 
     auto& remaining = world.at<int32_t>(entry::entry_ticks_offset);
     auto& target = world.at<int32_t>(entry::entry_target_offset);
@@ -350,12 +408,46 @@ void verify_vehicle_entry(const PVOwnershipApi& ownership) {
     assert(access->get_access(site, "cat285xe") == PV_VEHICLE_ACCESS_UNAVAILABLE);
     observe_vehicle_entry_site(site);
     assert(gameplay_session_token(site) && gameplay_session_token(site) != session_before_reload);
-    assert(access->get_access(site, "cat285xe") == PV_VEHICLE_ACCESS_DENIED);
+    assert(access->get_access(site, "cat285xe") == PV_VEHICLE_ACCESS_ALLOWED);
     assert(access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_ALLOWED);
+    assert(ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
+    objects[1] = reinterpret_cast<uintptr_t>(loaned.data());
+    native_exit(site);
+
+    assert(entry::cycle_candidate<0>(site, 1));
+    entry::enter_passenger(site, 1, 2);
+    assert(seated == 1 && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
+    native_exit(site);
+    refuse_native_driver = true;
+    entry::enter_driver<0>(site, 1);
+    refuse_native_driver = false;
+    assert(seated == SIZE_MAX && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
+    assert(access->set_access(site, "cat285xe", PV_VEHICLE_ACCESS_FORCE_DENY) == PV_VEHICLE_ACCESS_DENIED);
+    entry::enter_driver<0>(site, 1);
+    assert(seated == SIZE_MAX);
+    assert(placed->set_access(site, "cat285xe", "mission_cat", PV_VEHICLE_ACCESS_FORCE_ALLOW) == PV_PLACED_VEHICLE_OK);
+    entry::enter_driver<0>(site, 1);
+    assert(seated == 1 && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_UNOWNED);
+    native_exit(site);
+    assert(placed->set_access(site, "cat285xe", "mission_cat", PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP) == PV_PLACED_VEHICLE_OK);
+    assert(access->set_access(site, "cat285xe", PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP) == PV_VEHICLE_ACCESS_ALLOWED);
+    entry::enter_driver<0>(site, 1);
+    assert(seated == 1 && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_OWNED);
+    assert(world.balance() == 10000);
+    load_save(world, save<0>(world));
+    assert(ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_OWNED);
+    observe_vehicle_entry_site(site);
+    native_exit(site);
+    remaining = 1;
+    target = 2;
+    entry::advance_timed_entry(site);
+    assert(seated == 2 && ownership.get_owned(site, "loaded_tractor") == PV_OWNERSHIP_OWNED);
+
     auto* prior = std::exchange(session, nullptr);
     assert(!gameplay_session_token(site));
+    const int before = world_transitions;
     entry::enter_driver<0>(site, 1);
-    assert(world_transitions == 9 && access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_UNAVAILABLE);
+    assert(world_transitions == before + 1 && access->get_access(site, "dozer") == PV_VEHICLE_ACCESS_UNAVAILABLE);
     session = prior;
     entry::installed = false;
     std::puts("Local vehicle entry, passenger boarding, cycle filtering, and session access passed.");
@@ -369,12 +461,12 @@ void verify_vehicle_sale(const PVOwnershipApi& ownership) {
     const auto site = world.address();
     world.balance() = 100;
     load_save(world, {owned_record, "paid_vehicles:1:bucket"});
-    assert(sell_vehicle(site, "bucket", 3000) == VehicleSaleResult::unavailable);
-    assert(sell_vehicle(site, "cat285xe", 0) == VehicleSaleResult::unavailable);
+    assert(sell_equipment(site, "unknown", 3000) == EquipmentSaleResult::unavailable);
+    assert(sell_equipment(site, "cat285xe", -1) == EquipmentSaleResult::unavailable);
     world.at<uint8_t>(online_offset) = 1;
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::unavailable);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::unavailable);
     world.at<uint8_t>(online_offset) = 0;
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::station_busy);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::station_busy);
 
     world.at<uint64_t>(dispatch_targets_offset) = UINT64_MAX;
     const ModelId model{"cat285xe", 8}, attachment{"bucket", 6};
@@ -391,13 +483,13 @@ void verify_vehicle_sale(const PVOwnershipApi& ownership) {
         return slot == 2 ? "Vehicle occupied" : nullptr;
     };
     remove_sold_vehicle = [](uintptr_t, uint32_t) { assert(false); return false; };
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::despawn_blocked);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::despawn_blocked);
     assert((objects == std::array<uintptr_t, 3>{1, 2, 3}));
     assert(world.balance() == 100 && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_OWNED);
 
     station_return_refusal = [](uintptr_t, uint32_t, uint32_t) -> const char* { return nullptr; };
     remove_sold_vehicle = [](uintptr_t, uint32_t) { return true; };
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::despawn_blocked);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::despawn_blocked);
     assert(world.balance() == 100 && ownership.get_owned(site, "cat285xe") == PV_OWNERSHIP_OWNED);
     remove_sold_vehicle = [](uintptr_t world, uint32_t slot) {
         auto* slots = reinterpret_cast<uintptr_t*>(roster(world).first);
@@ -405,9 +497,9 @@ void verify_vehicle_sale(const PVOwnershipApi& ownership) {
         slots[slot] = 0;
         return true;
     };
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::sold);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::sold);
     assert((objects == std::array<uintptr_t, 3>{0, 2, 0}));
-    assert(sell_vehicle(site, "cat285xe", price) == VehicleSaleResult::unowned);
+    assert(sell_equipment(site, "cat285xe", price) == EquipmentSaleResult::unowned);
     station_return_refusal = nullptr;
     remove_sold_vehicle = nullptr;
     assert(world.balance() == 19459.75);
@@ -425,6 +517,47 @@ void verify_vehicle_sale(const PVOwnershipApi& ownership) {
     assert(buy_vehicle(reloaded.address(), "cat285xe", price) == PurchaseResult::bought);
     assert(ownership.get_owned(reloaded.address(), "cat285xe") == PV_OWNERSHIP_OWNED);
     std::puts("Vehicle sale proceeds, automatic despawn, blocked despawn, duplicate prevention, and ownership reload passed.");
+}
+
+void verify_depot_sales() {
+    using namespace native_machines;
+    auto world = std::make_unique<Site>();
+    const auto site = world->address();
+    SaveVehicleSettings settings;
+    settings.resale_percentage = 40;
+    load_save(*world, {encode_vehicle_settings(settings), "paid_vehicles:1:bucket", "paid_vehicles:1:trailer"});
+    world->at<uint64_t>(dispatch_targets_offset) = UINT64_MAX;
+    const ModelId fitted[]{{"large_loader", 12}, {"bucket", 6}};
+    const ModelId hitched[]{{"truck", 5}, {"trailer", 7}};
+    const ModelId host[]{{"large_loader", 12}, {}};
+    const std::array<uintptr_t, 3> metadata{reinterpret_cast<uintptr_t>(fitted),
+        reinterpret_cast<uintptr_t>(hitched), reinterpret_cast<uintptr_t>(host)};
+    std::array<uintptr_t, 3> objects{1, 2, 3};
+    world->at<uintptr_t>(world_machines_offset) = reinterpret_cast<uintptr_t>(objects.data());
+    world->at<uintptr_t>(world_machines_end_offset) = reinterpret_cast<uintptr_t>(objects.data() + objects.size());
+    world->at<uintptr_t>(world_model_data_offset) = reinterpret_cast<uintptr_t>(metadata.data());
+    world->at<uintptr_t>(world_model_data_end_offset) = reinterpret_cast<uintptr_t>(metadata.data() + metadata.size());
+    read_deployed_model = [](uintptr_t site, size_t slot) { return models(site).at(slot) + sizeof(ModelId); };
+    remove_sold_vehicle = [](uintptr_t, uint32_t) { assert(false); return false; };
+
+    assert(sell_equipment(site, "bucket", 3011) == EquipmentSaleResult::return_required);
+    assert(sell_equipment(site, "trailer", 15025) == EquipmentSaleResult::return_required);
+    assert(world->balance() == 0 && owns_vehicle(site, "bucket") && owns_vehicle(site, "trailer"));
+    assert((objects == std::array<uintptr_t, 3>{1, 2, 3}));
+
+    objects[0] = 0;
+    assert(sell_equipment(site, "bucket", 3011) == EquipmentSaleResult::sold);
+    assert(world->balance() == 1204.40 && !owns_vehicle(site, "bucket") && owns_vehicle(site, "trailer"));
+    objects[1] = 0;
+    assert(sell_equipment(site, "trailer", 15025) == EquipmentSaleResult::sold);
+    assert(world->balance() == 7214.40 && objects[2] == 3);
+    assert(sell_equipment(site, "trailer", 15025) == EquipmentSaleResult::unowned);
+    const auto snapshot = save<0>(*world);
+    load_save(*world, snapshot);
+    assert(!owns_vehicle(site, "bucket") && !owns_vehicle(site, "trailer"));
+    read_deployed_model = nullptr;
+    remove_sold_vehicle = nullptr;
+    std::puts("Attachment and trailer sales use the saved rate and require all deployed copies back at the depot.");
 }
 
 void verify_starting_fleet(const std::filesystem::path& map = {}) {
@@ -486,7 +619,7 @@ void verify_starting_fleet(const std::filesystem::path& map = {}) {
 
     world.at<uint64_t>(dispatch_targets_offset) = UINT64_MAX;
     machines[0] = machines[1] = 0;
-    assert(sell_vehicle(site, "cat285xe", 1000) == VehicleSaleResult::sold && world.balance() == 850);
+    assert(sell_equipment(site, "cat285xe", 1000) == EquipmentSaleResult::sold && world.balance() == 850);
     const auto sold_save = save<1>(world);
     // The base map still marks this vehicle Owned when the next save is loaded.
     machines[0] = 1;
@@ -497,9 +630,113 @@ void verify_starting_fleet(const std::filesystem::path& map = {}) {
         load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), 0, 0);
         finish_ownership_profile(1);
         assert(!owns_vehicle(site, "cat285xe"));
+
+        *session = {};
+        session->fresh_settings = true;
+        session->save_settings = SaveVehicleSettings{true, false};
+        session->starting_equipment = {{"cat285xe", false}, {"dozer", true}, {"large_loader", true},
+                                       {"bucket", true}, {"trailer", true}, {"bandvagn", true}};
+        load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), reinterpret_cast<uintptr_t>(&snapshot), 0);
+        assert(owns_vehicle(site, "dozer") && owns_vehicle(site, "large_loader"));
+        assert(!owns_vehicle(site, "cat285xe") && !owns_vehicle(site, "rock_bucket"));
+        assert(owns_vehicle(site, "bucket") && owns_vehicle(site, "trailer") && !owns_vehicle(site, "bandvagn"));
+        assert(world.balance() == 850);
+        const auto chosen = save<0>(world);
+        load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), reinterpret_cast<uintptr_t>(&chosen), 0);
+        assert(owns_vehicle(site, "dozer") && owns_vehicle(site, "large_loader"));
+        assert(owns_vehicle(site, "bucket") && owns_vehicle(site, "trailer"));
+        assert(sell_equipment(site, "large_loader", 1000) == EquipmentSaleResult::sold);
+        const auto previous_reader = read_deployed_model;
+        read_deployed_model = +[](uintptr_t site, size_t slot) { return models(site).at(slot); };
+        assert(sell_equipment(site, "trailer", 1000) == EquipmentSaleResult::sold);
+        read_deployed_model = previous_reader;
+        const auto after_sale = save<1>(world);
+        load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), reinterpret_cast<uintptr_t>(&after_sale), 0);
+        assert(!owns_vehicle(site, "large_loader") && owns_vehicle(site, "dozer") && !owns_vehicle(site, "trailer"));
+
+        *session = {};
+        session->fresh_settings = true;
+        session->save_settings = SaveVehicleSettings{true, false};
+        session->starting_equipment = {{"rock_bucket", false}};
+        load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), reinterpret_cast<uintptr_t>(&snapshot), 0);
+        assert(owns_vehicle(site, "cat285xe") && !owns_vehicle(site, "rock_bucket"));
+
+        *session = {};
+        session->fresh_settings = true;
+        session->save_settings = SaveVehicleSettings{false, true};
+        session->starting_equipment = {{"cat285xe", false}, {"dozer", true}, {"trailer", true}};
+        load_site_with_starting_fleet(site, reinterpret_cast<uintptr_t>(&world), reinterpret_cast<uintptr_t>(&snapshot), 0);
+        assert(profile_ownership(site, "dozer") == ProfileOwnership::owned);
+        assert(profile_ownership(site, "rock_bucket") == ProfileOwnership::owned);
+        assert(profile_ownership(site, "trailer") == ProfileOwnership::owned);
+        assert(profile_ownership(site, "large_loader") == ProfileOwnership::missing);
+        std::puts("Selected starters grant once and honor the new save's isolated or shared fleet.");
     }
     std::puts(map.empty() ? "Editor-owned starter vehicle grant and save/sale lifecycle passed."
                           : "Editor-owned starter vehicles use the map-only fleet.");
+}
+
+void verify_save_vehicle_settings() {
+    Site site;
+    const auto world = site.address();
+    site.balance() = 0;
+    SaveVehicleSettings settings{true, false};
+    settings.tuning.values[static_cast<size_t>(PriceControl::scale)] = 0;
+    settings.tuning.values[static_cast<size_t>(PriceControl::engine_power)] = 0;
+    const auto legacy_record = encode_vehicle_settings(settings);
+    const auto legacy = decode_vehicle_settings(legacy_record);
+    assert(legacy && !legacy->resale_percentage);
+    settings.resale_percentage = 33;
+    const auto record = encode_vehicle_settings(settings);
+    assert(decode_vehicle_settings(record)->resale_percentage == 33);
+    assert(!decode_vehicle_settings(record + ":1"));
+    auto invalid_resale = record;
+    const auto resale_at = vehicle_settings_prefix.size() + std::string_view("2:1:0:").size();
+    invalid_resale.replace(resale_at, 2, "101");
+    assert(!decode_vehicle_settings(invalid_resale));
+    assert(!decode_vehicle_settings(record.substr(0, record.rfind(':'))));
+    assert(!decode_vehicle_settings(std::string(vehicle_settings_prefix) + "2:1:0:1"));
+
+    session->fresh_settings = true;
+    session->save_settings = settings;
+    load_save(site, {encode_vehicle_settings({}), "paid_vehicles:2:73617665:dozer"});
+    assert(saved_price_tuning(world)->values == settings.tuning.values && !owns_vehicle(world, "dozer"));
+    session->fresh_settings = false;
+
+    load_save(site, {record});
+    assert(std::find(stock_applied.begin(), stock_applied.end(), record) == stock_applied.end());
+    assert(saved_price_tuning(world) && saved_price_tuning(world)->values == settings.tuning.values);
+    observe_vehicle_entry_site(world);
+    assert(vehicle_resale_percentage(world) == 33);
+    assert(vehicle_entry_session(world)->restrict_unowned);
+    const int free_price = automatic_price(500, *saved_price_tuning(world));
+    assert(free_price == 0 && buy_vehicle(world, "dozer", free_price) == PurchaseResult::bought);
+    assert(site.balance() == 0);
+    const auto snapshot = save<0>(site);
+    assert(snapshot == save<1>(site));
+    assert(std::count(snapshot.begin(), snapshot.end(), record) == 1);
+
+    // A second save for the same map uses its own terrain fleet.
+    load_save(site, {record});
+    assert(!owns_vehicle(world, "dozer"));
+    load_save(site, snapshot);
+    assert(owns_vehicle(world, "dozer"));
+    assert(saved_price_tuning(world)->values == settings.tuning.values);
+    assert(vehicle_resale_percentage(world) == 33);
+    site.at<uint64_t>(native_machines::dispatch_targets_offset) = UINT64_MAX;
+    assert(sell_equipment(world, "dozer", 25813) == EquipmentSaleResult::sold);
+    assert(site.balance() == 8518.29);
+
+    load_save(site, {legacy_record});
+    assert(ownership_active(world) && vehicle_resale_percentage(world) == default_resale_percentage);
+    load_save(site, {});
+    assert(!saved_price_tuning(world) && !owns_vehicle(world, "dozer"));
+    observe_vehicle_entry_site(world);
+    assert(!vehicle_entry_session(world)->restrict_unowned);
+    load_save(site, {record, record});
+    assert(!ownership_active(world) && !saved_price_tuning(world));
+    save<0>(site, false);
+    std::puts("New save fleet, access and pricing choices persist without leaking into other saves or the native profile.");
 }
 
 void verify_map_ownership(const PVOwnershipApi& ownership) {
@@ -524,12 +761,20 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
     const auto ridge = make_map(L"Ridge", true);
     const auto ordinary = make_map(L"Ordinary", false);
     const auto other_ordinary = make_map(L"Another ordinary map", false);
+    MapPricing restricted;
+    restricted.map_only_ownership = true;
+    restricted.restrict_unowned_vehicle_access = true;
+    restricted.resale_percentage = 40;
+    save_map_pricing(map_pricing_path(valley), restricted);
 
     Site site;
     const auto active = site.address();
     site.balance() = 30000;
     site.set_map(valley);
     load_save(site, {"dozer", "paid_vehicles:1:dozer"});
+    observe_vehicle_entry_site(active);
+    assert(vehicle_entry_session(active)->restrict_unowned);
+    assert(vehicle_resale_percentage(active) == 40);
     assert(ownership.get_owned(active, "dozer") == PV_OWNERSHIP_UNOWNED);
     assert(buy_vehicle(active, "cat285xe", 25000) == PurchaseResult::bought);
     assert(site.balance() == 5000);
@@ -540,6 +785,8 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
 
     site.set_map(quarry);
     load_save(site, valley_save);
+    observe_vehicle_entry_site(active);
+    assert(!vehicle_entry_session(active)->restrict_unowned);
     assert(ownership.get_owned(active, "cat285xe") == PV_OWNERSHIP_UNOWNED);
     assert(ownership.get_owned(active, "dozer") == PV_OWNERSHIP_UNOWNED);
     assert(ownership.set_owned(active, "loaded_tractor", 1) == PV_OWNERSHIP_OWNED);
@@ -560,7 +807,7 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
     assert(!owns_vehicle(other, "cat285xe") && !owns_vehicle(other, "loaded_tractor"));
     assert(buy_vehicle(other, "large_loader", 1000) == PurchaseResult::owned);
     other_world->at<uint64_t>(native_machines::dispatch_targets_offset) = UINT64_MAX;
-    assert(sell_vehicle(other, "large_loader", 1000) == VehicleSaleResult::sold);
+    assert(sell_equipment(other, "large_loader", 1000) == EquipmentSaleResult::sold);
     copy_profile(*other_world, site);
     auto older_ordinary_save = quarry_save;
     older_ordinary_save.push_back("paid_vehicles:1:large_loader");
@@ -685,9 +932,9 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
         reinterpret_cast<uintptr_t*>(native_machines::roster(site).first)[slot] = 0;
         return true;
     };
-    assert(sell_vehicle(linked_b.address(), "cat285xe", 4000) == VehicleSaleResult::sold);
+    assert(sell_equipment(linked_b.address(), "cat285xe", 4000) == EquipmentSaleResult::sold);
     assert(!roster_b.placed[0] && linked_b.balance() == depot_balance + 3000);
-    assert(sell_vehicle(linked_b.address(), "cat285xe", 4000) == VehicleSaleResult::unowned);
+    assert(sell_equipment(linked_b.address(), "cat285xe", 4000) == EquipmentSaleResult::unowned);
 
     const auto stale = profile_record("cat285xe", true);
     stock_collected.push_back(stale);
@@ -793,9 +1040,9 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
 
     load_save(starter_a, {});
     carry_profile(starter_b, starter_a);
-    assert(sell_vehicle(starter_a.address(), "dozer", 4000) == VehicleSaleResult::sold);
+    assert(sell_equipment(starter_a.address(), "dozer", 4000) == EquipmentSaleResult::sold);
     assert(!starter_roster_a.placed[3] && starter_a.balance() == 3000);
-    assert(sell_vehicle(starter_a.address(), "dozer", 4000) == VehicleSaleResult::unowned);
+    assert(sell_equipment(starter_a.address(), "dozer", 4000) == EquipmentSaleResult::unowned);
     const auto sale = std::string(sale_prefix) + isolated.ownership_group + ":dozer";
     assert(class_node(starter_a.set(), sale.data(), sale.size()));
     stock_collected.push_back(sale);
@@ -838,7 +1085,7 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
 
         load_save(starter_a, {linked_runs::encode(run_one)});
         carry_profile(starter_b, starter_a);
-        assert(sell_vehicle(starter_a.address(), "dozer", 4000) == VehicleSaleResult::sold);
+        assert(sell_equipment(starter_a.address(), "dozer", 4000) == EquipmentSaleResult::sold);
         const auto run_one_save = save<0>(starter_a);
         assert(std::count(run_one_save.begin(), run_one_save.end(), linked_runs::encode(run_one)) == 1);
         assert(std::none_of(stock_applied.begin(), stock_applied.end(), paid_record));
@@ -863,11 +1110,15 @@ void verify_map_ownership(const PVOwnershipApi& ownership) {
 
 EquipmentKind station_equipment_kind(std::string_view id) {
     if (id == "dozer" || id == "cat285xe" || id == "loaded_tractor" ||
-        id == "large_loader" || id == "excavator") return EquipmentKind::vehicle;
+        id == "large_loader" || id == "excavator" || id == "bandvagn") return EquipmentKind::vehicle;
     if (id == "bucket" || id == "large_bucket" || id == "rock_bucket" || id == "planing_bucket" ||
         id == "loader_rock_bucket" || id == "loader_planing_bucket") return EquipmentKind::attachment;
     if (id == "trailer") return EquipmentKind::trailer;
     return EquipmentKind::none;
+}
+
+bool station_equipment_dispatchable(std::string_view id) {
+    return id != "bandvagn" && id != "unreleased_attachment" && id != "unreleased_trailer";
 }
 
 bool remove_stale_linked_vehicle(uintptr_t site, uint32_t slot) {
@@ -980,7 +1231,7 @@ int main() {
         static const StationRow rows[]{
             {"dozer", nullptr, 0, 0x100}, {"truck", nullptr, 0, 0x100},
             {"bucket", nullptr, 0, 0x101}, {"feeder", nullptr, 0, 0x100},
-            {"cat285xe", nullptr, 0, 0x100}
+            {"cat285xe", nullptr, 0, 0x100}, {"bandvagn", nullptr, 0, 0x100}
         };
         *catalog = {rows, std::size(rows)};
         return catalog;
@@ -997,7 +1248,7 @@ int main() {
             Access{offer->price, offer->owned != 0, offer->affordable != 0, offer->stock != 0});
     };
     assert(api->visit_vehicles(original.address(), visit, &offers) == PV_VISIT_OK);
-    assert(offers.size() == 4 && !offers.count("bucket"));
+    assert(offers.size() == 4 && !offers.count("bucket") && !offers.count("bandvagn"));
     assert(offers.at("dozer").owned && !offers.at("dozer").affordable && offers.at("dozer").stock);
     assert(offers.at("cat285xe").owned && !offers.at("cat285xe").stock);
     assert(offers.at("truck").price == 6200 && !offers.at("truck").affordable);
@@ -1017,12 +1268,23 @@ int main() {
     assert(offers.at("feeder").price == 105000 && !offers.at("feeder").affordable);
     assert(offers.at("truck").price == 6200 && offers.at("truck").affordable);
     assert(offers.at("cat285xe").price == 38718 && offers.at("cat285xe").owned);
+    for (const auto* id : {"bandvagn", "unreleased_attachment", "unreleased_trailer"}) {
+        assert(buy_vehicle(original.address(), id, 34000) == PurchaseResult::unavailable);
+        assert(original.balance() == 70000 && !owns_vehicle(original.address(), id));
+    }
     assert(api->visit_vehicles(another_save.address(), visit, &offers) == PV_OWNERSHIP_UNAVAILABLE);
     load_save(original, {"paid_vehicles:1:invalid/id"});
     assert(api->get_owned(original.address(), "dozer") == PV_OWNERSHIP_UNAVAILABLE);
     save<0>(original, false);
+    auto previous_purchase = std::make_unique<Site>();
+    load_save(*previous_purchase, {"paid_vehicles:1:bandvagn"});
+    previous_purchase->at<uint64_t>(native_machines::dispatch_targets_offset) = UINT64_MAX;
+    assert(sell_equipment(previous_purchase->address(), "bandvagn", 34000) == EquipmentSaleResult::sold);
+    assert(previous_purchase->balance() == 25500 && !owns_vehicle(previous_purchase->address(), "bandvagn"));
     verify_vehicle_entry(*api);
     verify_vehicle_sale(*api);
+    verify_depot_sales();
     verify_starting_fleet();
+    verify_save_vehicle_settings();
     verify_map_ownership(*api);
 }

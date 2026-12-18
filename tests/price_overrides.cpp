@@ -80,6 +80,7 @@ void verify_tuning(const fs::path& directory) {
     add("mass", "[hooks]\n[[body]]\nmass = 2200\n");
     add("reference", "[[seat]]\n[[engine]]\npower = 150000\n[[wheel_drive]]\ngear_ratios = [1, 2, 3, 4]\n");
     add("missing", "[[seat]]\n[bracket]\n");
+    add("detachable", "[[seat]]\n[bracket]\nstart = 'bucket'\n");
     add("fixed_vehicle", "[[seat]]\n");
     add("personal_vehicle", "[[seat]]\n");
     add("author_vehicle", "[[seat]]\n");
@@ -90,6 +91,9 @@ void verify_tuning(const fs::path& directory) {
     const auto baseline = priced({});
     assert(baseline.warnings.empty());
     assert(quote_price(baseline, "digging") == 19142);
+    const auto detachable = std::find_if(baseline.entries.begin(), baseline.entries.end(),
+        [](const Quote& quote) { return quote.item == "detachable"; });
+    assert(detachable != baseline.entries.end() && detachable->default_attachment == "bucket");
     const struct Variation {
         PriceControl field;
         const char* item;
@@ -167,6 +171,13 @@ void verify_tuning(const fs::path& directory) {
     assert(career_offers().at("personal_vehicle") == 15000);
     const auto generated = definitions.quote(tuning, rules);
     assert(quote_price(generated, "fixed_vehicle") == 15000 && quote_price(generated, "author_vehicle") == 15000);
+    tuning.values[static_cast<size_t>(PriceControl::scale)] = 0;
+    rules.honor_external = true;
+    const auto free_offers = career_offers();
+    assert(free_offers.at("medium_loader") == 0 && free_offers.at("fitted") == 0 &&
+           free_offers.at("native_other") == 0);
+    assert(free_offers.at("truck") == 37001 && free_offers.at("personal_vehicle") == 2543 &&
+           free_offers.at("unmeasured_mod") == 3200);
 
     std::vector<std::string> warnings;
     const auto weight = [](PriceControl control) { return static_cast<size_t>(control); };

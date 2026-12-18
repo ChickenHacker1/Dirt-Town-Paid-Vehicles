@@ -13,6 +13,7 @@
 struct Quote {
     std::string mod, item, name, basis, category;
     int price;
+    std::string default_attachment{};
 };
 struct Catalog {
     std::vector<Quote> entries;
@@ -34,6 +35,7 @@ struct AuthoredStarter {
 };
 
 std::vector<AuthoredStarter> read_authored_starters(const std::filesystem::path& map);
+std::vector<AuthoredStarter> parse_authored_starters(std::string_view text);
 
 std::optional<VehicleMeasurement> stock_vehicle_measurement(std::string_view id);
 std::map<std::string, VehicleMeasurement, std::less<>> read_vehicle_measurements(

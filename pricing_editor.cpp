@@ -6,6 +6,7 @@
 #include "native_build.hpp"
 #include "native_site.hpp"
 #include "shop_catalog.hpp"
+#include "station.hpp"
 #include "framework/session_log.hpp"
 #include "framework/gui/gui.hpp"
 #include "framework/gui/editor.hpp"
@@ -43,6 +44,7 @@ using Input = bool (*)(uint32_t*, uintptr_t, uintptr_t, uintptr_t);
 const MLApi* loader;
 framework::ReadStationCatalog preview_station;
 size_t preview_stock_count;
+StationEquipmentAvailability preview_equipment_available;
 bool installed;
 void* original_toolbar;
 void* original_same_line;
@@ -279,12 +281,20 @@ bool draw_price_settings(const WeightTableLayout& table) {
     if constexpr (framework::release_features::linked_maps) draw_ownership_group();
     else if (ImGui::Checkbox("Map-only ownership", &editor.draft.map_only_ownership) && !editor.draft.map_only_ownership)
         editor.draft.ownership_group.clear();
-    ImGui::Checkbox("Honor external price overrides", &editor.draft.equipment.honor_external);
-    ImGui::SetItemTooltip("Apply player, packaged, and equipment author prices to items without a map price.");
+    framework::gui::editor::checkbox_with_tooltip("Restrict access to unowned vehicles",
+        &editor.draft.restrict_unowned_vehicle_access,
+        "Require ownership or a mission access grant to enter a placed vehicle.");
+    framework::gui::editor::checkbox_with_tooltip("Honor external price overrides", &editor.draft.equipment.honor_external,
+        "Apply player, packaged, and equipment author prices to items without a map price.");
+    ImGui::SetNextItemWidth(7.f * ImGui::GetFontSize());
+    ImGui::InputInt("Resale percentage", &editor.draft.resale_percentage, 0, 0);
+    ImGui::SetItemTooltip("Percentage of the current Shop price paid back when selling a vehicle, attachment, or trailer. New saves can override this default.");
+    const bool valid_resale = valid_resale_percentage(editor.draft.resale_percentage);
+    if (!valid_resale) ImGui::TextWrapped("Enter a whole resale percentage from 0 to 100.");
     ImGui::EndDisabled();
 
     ImGui::TextWrapped("Set this map's price weights. Unchecked fields follow the player's pricing mode.");
-    ImGui::TextWrapped("1 keeps the usual influence. 0 uses the reference. Above 1 amplifies the difference.");
+    ImGui::TextWrapped("1 keeps the usual influence. 0 disables the influence. Above 1 amplifies the difference.");
 
     ImGui::BeginDisabled(!editor.loaded.editable);
     if (begin_weights_table(table)) {
@@ -319,14 +329,14 @@ bool draw_price_settings(const WeightTableLayout& table) {
         const auto& field = editor.draft.fields[i];
         valid &= !field || valid_price_control(i, *field);
     }
-    if (!valid) ImGui::TextWrapped("Enter weights from 0 to 10 and an overall multiplier from 0.01 to 10.");
+    if (!valid) ImGui::TextWrapped("Enter weights and an overall multiplier from 0 to 10.");
     if (!editor.status.empty()) ImGui::TextWrapped("%s", editor.status.c_str());
     if (ImGui::Button("Clear map values")) {
         editor.draft.fields = {};
         valid = true;
     }
     ImGui::EndDisabled();
-    return valid && editor.loaded.editable;
+    return valid && valid_resale && editor.loaded.editable;
 }
 
 void update_price_preview() {
@@ -344,7 +354,10 @@ void update_price_preview() {
         if (preview_station) preview_station(&station);
         if (!station.rows || !preview_stock_count || station.count < preview_stock_count || station.count > 4096)
             throw std::runtime_error("Equipment catalog unavailable");
-        preview.offers = shop_offers(station, preview_stock_count, preview.source->equipment.quote(tuning, rules));
+        preview.offers = shop_offers(station, preview_stock_count, preview.source->equipment.quote(tuning, rules),
+                                     preview_equipment_available);
+        preview.offers.erase(std::remove_if(preview.offers.begin(), preview.offers.end(),
+            [](const EquipmentOffer& offer) { return !offer.dispatchable; }), preview.offers.end());
         preview.tuning = tuning;
         preview.rules = rules;
     } catch (const std::exception& error) {
@@ -366,8 +379,10 @@ void draw_map_price(const EquipmentOffer& offer) {
     ImGui::SetItemTooltip("Enter a positive whole price. Map prices take priority over outside prices and weights.");
     if (has_map_price) {
         if (ImGui::SmallButton("Clear map price")) exact.erase(found);
-    } else if (ImGui::SmallButton("Set current price")) {
-        exact.emplace(offer.id, offer.price);
+    } else {
+        ImGui::BeginDisabled(offer.price == 0);
+        if (ImGui::SmallButton("Set current price")) exact.emplace(offer.id, offer.price);
+        ImGui::EndDisabled();
     }
     ImGui::PopID();
 }
@@ -568,6 +583,7 @@ bool initialize_pricing_editor(const MLApi& api) {
     loader = &api;
     preview_station = framework::station_catalog_reader(api.game);
     preview_stock_count = framework::station_stock_count(api.game);
+    preview_equipment_available = &station_equipment_dispatchable;
     stock_button = reinterpret_cast<Button>(api.game + editor_button_rva);
     push_editor_style = reinterpret_cast<void (*)()>(api.game + push_editor_style_rva);
     pop_editor_style = reinterpret_cast<void (*)()>(api.game + pop_editor_style_rva);

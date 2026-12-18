@@ -68,7 +68,8 @@ EquipmentKind station_row_kind(uint16_t native_kind) {
     }
 }
 
-std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes) {
+std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_count, const Catalog& quotes,
+                                       StationEquipmentAvailability equipment_available) {
     std::vector<EquipmentOffer> offers;
     if (!quotes.available || !station.rows || station.count > 4096) return offers;
 
@@ -117,8 +118,10 @@ std::vector<EquipmentOffer> shop_offers(StationCatalog station, size_t stock_cou
             offers.push_back({row.name, label, fallback_category, automatic_price(baseline, quotes.tuning), kind});
         }
     }
-    for (auto& offer : offers)
+    for (auto& offer : offers) {
         if (const auto price = quotes.equipment_prices.price(offer.id)) offer.price = *price;
+        if (equipment_available) offer.dispatchable = equipment_available(offer.id);
+    }
     std::sort(offers.begin(), offers.end(), [](const EquipmentOffer& a, const EquipmentOffer& b) {
         return a.name != b.name ? a.name < b.name : a.id < b.id;
     });

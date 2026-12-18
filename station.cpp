@@ -15,6 +15,7 @@ namespace {
 using framework::LogLevel;
 constexpr char mod_id[] = "paid_vehicles";
 constexpr uint32_t visible_rva = 0x133C910;
+constexpr uint8_t visible_prologue[]{0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x55, 0x57, 0x56, 0x53, 0x48, 0x83, 0xec, 0x20};
 constexpr uint32_t order_rva = 0xD55010;
 constexpr uint32_t dispatch_rva = 0x12F2980;
 using native_build::online_offset;
@@ -48,6 +49,7 @@ using Order = void (*)(uintptr_t, const NativeOrder*);
 using Dispatch = int (*)(uintptr_t, uintptr_t, uintptr_t, uint8_t);
 const MLApi* loader;
 ReadStationCatalog read_catalog;
+Visibility native_visibility;
 void* original_visibility[2];
 void* original_order;
 thread_local uintptr_t dispatch_site;
@@ -137,12 +139,28 @@ EquipmentKind station_equipment_kind(std::string_view id) {
     return EquipmentKind::none;
 }
 
+bool station_equipment_dispatchable(std::string_view id) {
+    if (!native_visibility || !framework::valid_station_item_id(id)) return false;
+    // Use the stock eligibility check before the Paid Vehicles ownership filter.
+    const VisibilityKey key{id.size(), id.data()};
+    return native_visibility(&key);
+}
+
 bool station_hides_placed_vehicle(uintptr_t site, std::string_view id) {
     return ownership_active(site) && framework::valid_station_item_id(id) &&
            dispatch_locked(site, {id.data(), id.size()}, EquipmentKind::vehicle);
 }
 
 void initialize_station_preview(const MLApi& api, bool ownership_save_ready) {
+    if (!native_build::supported(api)) {
+        framework::log(LogLevel::warning, "station", "Forward Station integration unavailable on this game build");
+        return;
+    }
+    if (std::memcmp(api.game + visible_rva, visible_prologue, sizeof visible_prologue) != 0) {
+        framework::log(LogLevel::error, "station", "Forward Station dispatch eligibility signature changed");
+        return;
+    }
+    native_visibility = reinterpret_cast<Visibility>(api.game + visible_rva);
     char setting[16]{};
     api.Setting(mod_id, "vehicle ownership", setting, sizeof(setting));
     const bool own = std::strcmp(setting, "off") != 0;
@@ -155,10 +173,6 @@ void initialize_station_preview(const MLApi& api, bool ownership_save_ready) {
     framework::log(LogLevel::info, "station", "Settings ownership=%s shop=%s preview=%s",
                    own ? "on" : "off", shop ? "on" : "off", preview ? "on" : "off");
     if (!preview && !shop) return;
-    if (!native_build::supported(api)) {
-        framework::log(LogLevel::warning, "station", "Forward Station integration unavailable on this game build");
-        return;
-    }
     read_catalog = framework::station_catalog_reader(api.game);
     if (!read_catalog) {
         framework::log(LogLevel::error, "station", "Forward Station catalog entry point changed");

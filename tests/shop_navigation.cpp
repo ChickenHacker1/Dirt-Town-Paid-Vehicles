@@ -23,6 +23,7 @@ static bool deployed;
 static bool block_despawn;
 static int expected_dozer_price = 100000;
 static double balance = 120000;
+int vehicle_resale_percentage(uintptr_t) { return default_resale_percentage; }
 bool ownership_active(uintptr_t site) { return purchasing_enabled && site != 0; }
 bool owns_vehicle(uintptr_t, std::string_view id) { return purchases.count(id) != 0; }
 std::optional<double> vehicle_balance(uintptr_t) { return balance; }
@@ -36,19 +37,23 @@ PurchaseResult buy_vehicle(uintptr_t site, std::string_view id, int price) {
     ++purchase_calls;
     return PurchaseResult::bought;
 }
-VehicleSaleResult vehicle_sale_status(uintptr_t site, std::string_view id, int) {
-    assert(site == 1 && id == "dozer" && owns_vehicle(site, id));
-    return block_despawn ? VehicleSaleResult::despawn_blocked : VehicleSaleResult::ready;
+EquipmentSaleResult equipment_sale_status(uintptr_t site, std::string_view id, int) {
+    assert(site == 1 && owns_vehicle(site, id));
+    if (block_despawn)
+        return id == "dozer" ? EquipmentSaleResult::despawn_blocked : EquipmentSaleResult::return_required;
+    return EquipmentSaleResult::ready;
 }
-VehicleSaleResult sell_vehicle(uintptr_t site, std::string_view id, int price) {
-    assert(vehicle_sale_status(site, id, price) == VehicleSaleResult::ready);
-    assert(price == expected_dozer_price);
+EquipmentSaleResult sell_equipment(uintptr_t site, std::string_view id, int price) {
+    assert(equipment_sale_status(site, id, price) == EquipmentSaleResult::ready);
+    if (id == "dozer") assert(price == expected_dozer_price);
+    else assert(price == purchases.find(id)->second);
     purchases.erase(std::string(id));
     deployed = false;
-    balance += vehicle_sale_value(price);
+    balance += vehicle_sale_value(price, vehicle_resale_percentage(site));
     ++sale_calls;
-    return VehicleSaleResult::sold;
+    return EquipmentSaleResult::sold;
 }
+std::string_view deployed_equipment_model(uintptr_t, size_t) { return {}; }
 
 namespace {
 constexpr ImU32 teal = IM_COL32(17, 155, 136, 255);
@@ -71,6 +76,9 @@ StationRow rows[]{
     {"workshop_model", "Workshop model", 0, 0x100},
     {"workshop_bucket", "Mod bucket", 0, 0x101},
     {"workshop_trailer", "Mod trailer", 0, 0x102},
+    {"bandvagn", "Tracked carrier", 0, 0x100},
+    {"unreleased_attachment", "Unreleased attachment", 0, 0x101},
+    {"unreleased_trailer", "Unreleased trailer", 0, 0x102},
 };
 unsigned char boards[2][0x82]{};
 std::vector<std::string> visible_thumbnails;
@@ -390,15 +398,15 @@ void verify_station_sale() {
         end_vehicle_shop();
         ImGui::Render();
     };
-    const auto click_sale = [&] {
-        draw("dozer", false, true);
-        draw("dozer", true, true);
-        draw("dozer", false, true);
+    const auto click_sale = [&](const char* id = "dozer") {
+        draw(id, false, true);
+        draw(id, true, true);
+        draw(id, false, true);
     };
     boards[1][0x80] = 0;
     purchases.emplace("dozer", expected_dozer_price);
     deployed = true;
-    const auto proceeds = vehicle_sale_value(expected_dozer_price);
+    const auto proceeds = vehicle_sale_value(expected_dozer_price, default_resale_percentage);
     const auto before = balance;
     block_despawn = true;
     click_sale();
@@ -413,6 +421,21 @@ void verify_station_sale() {
     click_sale();
     assert(!station_sale && !deployed && !purchases.count("dozer") && balance == before + proceeds);
     draw("dozer", false, false);
+    for (const auto* id : {"bucket", "trailer"}) {
+        const int price = id == std::string_view("bucket") ? 3000 : 15000;
+        purchases.emplace(id, price);
+        const double before_equipment_sale = balance;
+        block_despawn = true;
+        click_sale(id);
+        assert(!station_sale && purchases.count(id) && balance == before_equipment_sale);
+        block_despawn = false;
+        click_sale(id);
+        assert(station_sale && station_sale->offer.id == id && balance == before_equipment_sale);
+        click_sale(id);
+        assert(!station_sale && !purchases.count(id));
+        assert(balance == before_equipment_sale + vehicle_sale_value(price, default_resale_percentage));
+        draw(id, false, false);
+    }
 }
 
 void verify_shop_filters(const station_ui::Tabs& tabs) {
@@ -617,7 +640,12 @@ EquipmentKind station_equipment_kind(std::string_view id) {
     return row == std::end(rows) ? EquipmentKind::none : station_row_kind(row->kind);
 }
 
+bool station_equipment_dispatchable(std::string_view id) {
+    return id != "bandvagn" && id != "unreleased_attachment" && id != "unreleased_trailer";
+}
+
 int main() {
+    assert(resale_price(25813, 33) == "$8,518.29");
     MLApi api{};
     api.ImGui = test_imgui;
     api.Toast = [](const char*) {};
@@ -674,6 +702,14 @@ int main() {
     const auto selected_tab = draw_vertices();
     assert(color_count(selected_tab, teal) == 4 && !same_drawing(hovered_tab));
     assert(active == EquipmentKind::vehicle && visible_thumbnails.size() == 4);
+    for (const auto* id : {"bandvagn", "unreleased_attachment", "unreleased_trailer"}) {
+        const auto unreleased = std::find_if(offers.begin(), offers.end(),
+            [id](const EquipmentOffer& offer) { return offer.id == id; });
+        assert(unreleased != offers.end() && !unreleased->dispatchable && !shop_offer_visible(*unreleased));
+        purchases.emplace(id, 34000);
+        assert(shop_offer_visible(*unreleased));
+        purchases.erase(id);
+    }
     assert(std::any_of(offers.begin(), offers.end(), [](const EquipmentOffer& offer) {
         return offer.id == "new_stock_model" && offer.name == "new_stock_model" && offer.price > 0;
     }));
@@ -758,6 +794,10 @@ int main() {
     click({100, 195}, true);
     click({100, 195}, true);
     assert(purchase_calls == 2 && purchases.count("bucket"));
+    click({100, 195}, true);
+    assert(confirming_sale);
+    click({100, 195}, true);
+    assert(!confirming_sale && !purchases.count("bucket") && sale_calls == 2);
 
     const float vehicle_caption = framework::gui::text_size(*font, 12.5f * scale, "VEHICLES").x;
     const float trailer_x = 755 + last_caption + vehicle_caption + 49 * scale;
@@ -783,6 +823,10 @@ int main() {
     click({100, 195}, true);
     click({100, 195}, true);
     assert(purchase_calls == 3 && purchases.count("trailer"));
+    click({100, 195}, true);
+    assert(confirming_sale);
+    click({100, 195}, true);
+    assert(!confirming_sale && !purchases.count("trailer") && sale_calls == 3);
 
     // Focus the tab strip with the pointer, then Shift+Tab to the previous tab with
     // the host's directional keyboard navigation disabled.

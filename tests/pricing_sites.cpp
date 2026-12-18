@@ -204,6 +204,10 @@ void verify_price_preview(uintptr_t site, ImGuiWindow& panel) {
 
     editor.draft.fields[scale_index] = 0.0;
     fixture_frame(site);
+    assert(panel_table(panel, "Equipment"));
+    assert(preview_price("powered") == 0 && preview_price("medium_loader") == 22000);
+    editor.draft.fields[scale_index] = -1.0;
+    fixture_frame(site);
     assert(!panel_table(panel, "Equipment"));
     editor.draft = {};
 }
@@ -235,16 +239,18 @@ void verify_price_preview_resize(uintptr_t site, ImGuiWindow& panel) {
             return preview;
         };
 
-        const auto* compact = resize(650.f);
+        // Start above the preview's minimum height so the full resize delta is visible.
+        constexpr float compact_window_height = 700.f;
+        const auto* compact = resize(compact_window_height);
         const float compact_height = compact->OuterRect.GetHeight();
         const float compact_scroll = compact->InnerWindow->ScrollMax.y;
-        const auto* expanded = resize(815.f);
-        assert(expanded->OuterRect.GetHeight() > compact_height + 150.f);
+        const auto* expanded = resize(compact_window_height + 140.f);
+        assert(expanded->OuterRect.GetHeight() > compact_height + 125.f);
         const auto& body = pricing_body(panel);
         assert(expanded->OuterRect.Max.y >= body.InnerRect.Max.y - body.WindowPadding.y - 3.f);
         assert(expanded->OuterRect.Max.y <= body.InnerRect.Max.y - body.WindowPadding.y + 1.f);
         assert(expanded->InnerWindow->ScrollMax.y > 0.f && expanded->InnerWindow->ScrollMax.y < compact_scroll);
-        const auto* restored = resize(650.f);
+        const auto* restored = resize(compact_window_height);
         assert(restored->OuterRect.GetHeight() == compact_height);
     }
 
@@ -369,19 +375,25 @@ int wmain() {
 
     fixture_frame(site.address(), true);
     assert(buttons_drawn == 1 && editor.open && editor.draft.fields == PriceOverrides{} && !editor.draft.map_only_ownership);
+    assert(!editor.draft.restrict_unowned_vehicle_access);
     auto* panel = ImGui::FindWindowByName("Pricing###paid_vehicles_editor_pricing");
     assert(panel);
     verify_pricing_layout(site.address(), *panel);
     verify_price_preview(site.address(), *panel);
     verify_price_preview_resize(site.address(), *panel);
     ImGui::SetWindowSize(panel, {520.f, 360.f});
-    editor.draft.fields[scale_index] = 0.0;
+    editor.draft.fields[scale_index] = -1.0;
     click_footer(site.address(), *panel, true, false);
     assert(editor.open && !fs::exists(map_pricing_path(map_a)));
     uint32_t mouse = 0x401;
     assert(!filter_editor_input(&mouse, 0, 0, 0) && mouse == 0);
     editor.draft.fields[scale_index] = 4.0;
+    editor.draft.resale_percentage = 101;
+    click_footer(site.address(), *panel, true, false);
+    assert(editor.open && !fs::exists(map_pricing_path(map_a)));
+    editor.draft.resale_percentage = 42;
     editor.draft.map_only_ownership = true;
+    editor.draft.restrict_unowned_vehicle_access = true;
     editor.draft.equipment.honor_external = false;
     editor.draft.equipment.exact.emplace("preview_bucket", 800);
     click_footer(site.address(), *panel, true);
@@ -389,7 +401,8 @@ int wmain() {
     std::vector<std::string> warnings;
     const auto author_file = read_map_pricing(map_pricing_path(map_a), warnings);
     assert(author_file.fields[scale_index] == 4.0 && !author_file.fields[static_cast<size_t>(PriceControl::engine_power)]);
-    assert(author_file.map_only_ownership);
+    assert(author_file.map_only_ownership && author_file.restrict_unowned_vehicle_access);
+    assert(author_file.resale_percentage == 42);
     assert(!author_file.equipment.honor_external && author_file.equipment.price("preview_bucket") == 800);
     const auto gameplay_quotes = shop_offers({preview_rows, std::size(preview_rows)}, 2, current_price_catalog(site.address()));
     assert(std::any_of(gameplay_quotes.begin(), gameplay_quotes.end(), [](const auto& offer) {
@@ -400,6 +413,8 @@ int wmain() {
 
     fixture_frame(site.address(), true);
     assert(editor.open && editor.draft.fields[scale_index] == 4.0 && editor.draft.map_only_ownership);
+    assert(editor.draft.restrict_unowned_vehicle_access);
+    assert(editor.draft.resale_percentage == 42);
     auto external_edit = author_file;
     external_edit.equipment.exact.insert_or_assign("preview_bucket", 900);
     save_map_pricing(map_pricing_path(map_a), external_edit);

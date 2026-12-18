@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <filesystem>
 #include <string>
+#include "catalog.hpp"
 
 namespace pricing_site {
 inline constexpr uintptr_t filename_offset = 0x5CF0;
@@ -54,5 +55,13 @@ inline fs::path local_map(const fs::path& filename, const fs::path& root) {
     if (error) return {};
     const auto canonical_map = fs::canonical(path, error);
     return !error && local_layout(canonical_map, canonical_root) ? canonical_map : fs::path{};
+}
+
+inline fs::path site_pricing_path(const fs::path& filename) {
+    if (!filename.is_absolute() || _wcsicmp(filename.extension().c_str(), L".toml") != 0) return {};
+    std::error_code error;
+    if (!fs::is_regular_file(filename, error)) return {};
+    const auto canonical = fs::canonical(filename, error);
+    return error ? fs::path{} : map_pricing_path(canonical);
 }
 } // namespace pricing_site

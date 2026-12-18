@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <optional>
@@ -17,8 +18,14 @@ enum class PriceControl : size_t {
 
 struct PriceField { const char* key; const char* label; double minimum; };
 inline constexpr double price_tuning_maximum = 10.0;
+inline constexpr int default_resale_percentage = 75;
+
+inline constexpr bool valid_resale_percentage(int64_t value) {
+    return value >= 0 && value <= 100;
+}
+
 inline constexpr std::array<PriceField, static_cast<size_t>(PriceControl::count)> price_fields{{
-    {"scale", "Overall price multiplier", 0.01},
+    {"scale", "Overall price multiplier", 0},
     {"cargo_space", "Hauler cargo space", 0},
     {"fitted_bucket", "Fitted loader / excavator bucket", 0},
     {"blade_area", "Dozer blade area", 0},
@@ -93,11 +100,15 @@ struct MapPricing {
     bool map_only_ownership = false;
     EquipmentPriceRules equipment;
     std::string ownership_group;
+    bool restrict_unowned_vehicle_access = false;
+    int resale_percentage = default_resale_percentage;
 
     bool operator==(const MapPricing& other) const {
         return fields == other.fields && editable == other.editable &&
                map_only_ownership == other.map_only_ownership && equipment == other.equipment &&
-               ownership_group == other.ownership_group;
+               ownership_group == other.ownership_group &&
+               restrict_unowned_vehicle_access == other.restrict_unowned_vehicle_access &&
+               resale_percentage == other.resale_percentage;
     }
 };
 
@@ -120,5 +131,6 @@ inline int scale_price(int base, double multiplier) {
 }
 
 inline int automatic_price(int legacy_price, const PriceTuning& tuning) {
-    return scale_price(legacy_price, tuning.value(PriceControl::scale));
+    const auto scale = tuning.value(PriceControl::scale);
+    return scale == 0 ? 0 : scale_price(legacy_price, scale);
 }

@@ -35,6 +35,7 @@ inline constexpr ImU32 dropdown_row_pressed = IM_COL32(207, 183, 135, 255);
 inline constexpr ImU32 dropdown_scrollbar = IM_COL32(217, 197, 151, 255);
 inline constexpr ImU32 primary = IM_COL32(224, 192, 137, 255);
 inline constexpr ImU32 red = IM_COL32(148, 49, 37, 255);
+inline constexpr ImU32 green = IM_COL32(41, 99, 50, 255);
 inline constexpr ImU32 backing = IM_COL32(100, 70, 46, 255);
 inline constexpr ImU32 metal = IM_COL32(179, 166, 134, 255);
 inline constexpr ImU32 metal_light = IM_COL32(220, 209, 175, 255);
@@ -104,7 +105,26 @@ private:
     bool standard_spacing_;
 };
 
+template<class Content>
+inline void paper_item_tooltip(PaperTypography type, Content content) {
+    if (!ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled)) return;
+    const PaperStyle style(type);
+    if (ImGui::BeginTooltip()) {
+        content();
+        ImGui::EndTooltip();
+    }
+}
+
 enum class PaperAction { normal, primary };
+
+inline bool paper_text_field(const char* label, char* buffer, size_t capacity, ImGuiInputTextFlags flags = 0) {
+    ImGui::TextUnformatted(label);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const bool changed = ImGui::InputText("##value", buffer, capacity, flags);
+    ImGui::PopID();
+    return changed;
+}
 
 namespace detail {
 struct PaperButtonMetrics { float gap, stroke; };
@@ -287,6 +307,40 @@ private:
     bool row_held_ = false;
     bool selected_visible_ = false;
     ImRect selected_;
+};
+
+inline bool paper_choice_field(const char* label, const char* const* options, size_t count, size_t& selected) {
+    ImGui::TextUnformatted(label);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    bool changed = false;
+    {
+        PaperDropdown dropdown("##value", selected < count ? options[selected] : "");
+        if (dropdown) {
+            for (size_t i = 0; i < count; ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                if (dropdown.option(options[i], i == selected)) {
+                    changed = selected != i;
+                    selected = i;
+                }
+                ImGui::PopID();
+            }
+        }
+    }
+    ImGui::PopID();
+    return changed;
+}
+
+class PaperSettingsBody {
+public:
+    PaperSettingsBody(const char* id, float max_height) {
+        ImGui::SetNextWindowSizeConstraints({0, 0}, {FLT_MAX, max_height});
+        ImGui::BeginChild(id, {0, 0}, ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize |
+                                     ImGuiChildFlags_NavFlattened);
+    }
+    ~PaperSettingsBody() { ImGui::EndChild(); }
+    PaperSettingsBody(const PaperSettingsBody&) = delete;
+    PaperSettingsBody& operator=(const PaperSettingsBody&) = delete;
 };
 
 class PaperWindow {

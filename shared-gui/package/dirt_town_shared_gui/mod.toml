@@ -1,0 +1,7 @@
+name = "Dirt Town Shared GUI"
+version = "0.1.3"
+description = "Hosts the shared New Save Settings panel for participating mods."
+loader = "4.0.1"
+game = ["25c710534b58"]
+needs = ["dirt_town_shared_gui.dll"]
+events = []

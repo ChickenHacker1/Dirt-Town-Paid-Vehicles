@@ -1,4 +1,5 @@
-#pragma once
+#ifndef DIRT_TOWN_SHARED_GUI_HPP
+#define DIRT_TOWN_SHARED_GUI_HPP
 
 #include <modloader.h>
 #include <imgui.h>
@@ -195,3 +196,5 @@ inline void hud_label(ImFont& font, float scale, std::string_view text,
 }
 
 }  // namespace framework::gui
+
+#endif

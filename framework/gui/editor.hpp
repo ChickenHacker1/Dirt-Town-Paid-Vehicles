@@ -9,6 +9,12 @@
 
 namespace framework::gui::editor {
 
+inline bool checkbox_with_tooltip(const char* label, bool* value, const char* tooltip) {
+    const bool changed = ImGui::Checkbox(label, value);
+    ImGui::SetItemTooltip("%s", tooltip);
+    return changed;
+}
+
 enum class PanelAppearance { host, paper };
 
 struct PanelLayout {

@@ -44,7 +44,7 @@ The setter is idempotent. Ownership is recorded in the player profile on ordinar
 
 Paid Vehicles 0.1.17 extends the same version 1 table with `visit_vehicles`. Check that the returned `size` covers the extended table before calling it. The visitor receives loaded vehicle model IDs, shop categories, current prices, ownership and affordability for the active save. Copy any strings needed after the callback. An unowned vehicle is affordable when the player can buy one at its current shop price. The query makes no purchase and returns `PV_VISIT_OK` on success or `PV_OWNERSHIP_UNAVAILABLE` when the active vehicle economy cannot be read.
 
-Read offers again when you need the current price or affordability. The visitor uses the active site's [map pricing and player fallback mode](PRICING.md) even before opening the Shop.
+Read offers again when you need the current price or affordability. The visitor uses the active site's [map pricing and player fallback mode](PRICING.md) even before opening the Shop. Since 0.3.7, the visitor lists only vehicles the game allows the Forward Station to dispatch.
 
 Paid Vehicles uses Cash Control's active map wallet when available. The prerelease `PVGetCashGroup` and `PVGetLinkedRun` compatibility exports return `0` in this single-map release.
 
@@ -57,18 +57,18 @@ Paid Vehicles uses Cash Control's active map wallet when available. The prerelea
 
 ## Lend or lock a placed vehicle
 
-Paid Vehicles 0.1.27 adds the separate `PVGetVehicleAccessApi` export. `PVGetOwnershipApi` version 1 remains compatible with existing callers. Use the same stock or manifest model ID as the Shop. An override applies to every placed copy of that model on the active site, including modded vehicles. With no override, entry follows the model's Paid Vehicles ownership.
+Paid Vehicles 0.1.27 adds the separate `PVGetVehicleAccessApi` export. `PVGetOwnershipApi` version 1 remains compatible with existing callers. Use the same stock or manifest model ID as the Shop. An override applies to every placed copy of that model on the active site, including modded vehicles. Since 0.3.3, the map's **Restrict access to unowned vehicles** setting governs entry by default. When it is off, taking control of a placed vehicle records ownership in the current fleet.
 
 | Call or rule | Effect |
 | --- | --- |
 | `get_access(site, model_id)` | Returns whether entry is currently allowed. |
 | `PV_VEHICLE_ACCESS_FORCE_ALLOW` | Lets the player enter a placed vehicle, including an unowned model. |
 | `PV_VEHICLE_ACCESS_FORCE_DENY` | Blocks entry, including to an owned model. A player already aboard can leave normally. |
-| `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` | Clears the override so entry follows ownership again. |
+| `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` | Clears the override and restores the map's normal entry rules. |
 
 Both functions return `PV_VEHICLE_ACCESS_ALLOWED` or `PV_VEHICLE_ACCESS_DENIED` on success. `PV_VEHICLE_ACCESS_UNKNOWN_MODEL` means the ID is absent from the loaded vehicle catalog or belongs to equipment such as an attachment. `PV_VEHICLE_ACCESS_UNAVAILABLE` covers inactive ownership or entry hooks, a different site, an invalid rule, and calls from outside the active gameplay thread. Call from main-thread `ML_FRAME` or `ML_TICK` after Paid Vehicles sees the active site's first gameplay frame. Pass the current callback's site each time.
 
-Overrides affect driver entry, passenger boarding, vehicle switching, and timed entry into an existing vehicle. Ownership, dispatch, and cash are unaffected. Overrides expire when the site closes or a save is loaded. Save restoration and scripted direct seating continue to use the game's own rules. If a placed vehicle has no recognized model ID, Paid Vehicles leaves its entry to the game and logs the first unresolved attempt in the session.
+Overrides affect driver entry, passenger boarding, vehicle switching, and timed entry into an existing vehicle. A force-allow override grants temporary access only. Overrides expire when the site closes or a save is loaded. Save restoration and scripted direct seating continue to use the game's own rules. If a placed vehicle has no recognized model ID, Paid Vehicles leaves its entry to the game and logs the first unresolved attempt in the session.
 
 ```cpp
 int32_t allow_mission_dozer(uintptr_t site) {
@@ -85,3 +85,15 @@ int32_t allow_mission_dozer(uintptr_t site) {
 ```
 
 When the mission finishes, call `set_access` with `PV_VEHICLE_ACCESS_FOLLOW_OWNERSHIP` to end the loan, or with `PV_VEHICLE_ACCESS_FORCE_DENY` to prevent re-entry even if the player owns the model.
+
+## Spawn or lend one named vehicle
+
+Paid Vehicles 0.3.1 exports `PVGetPlacedVehicleApi`. Request `PV_PLACED_VEHICLE_API_V1` and check the table size. Use the main gameplay thread with the current site. `available` reports whether the site's entry system is ready. `validate` checks a model and its named instance before delivery or an entry grant.
+
+`spawn` places the vehicle on the terrain at the supplied X and Z in metres, with yaw in degrees. Give it a stable instance name of up to 15 letters, digits, underscores, or hyphens. A vehicle already present with that name and model counts as success. A different model with the same name is invalid. Spawn leaves Paid Vehicles ownership and cash intact.
+
+Since 0.3.2, new deliveries fit the stock wheel loader and excavator buckets and any compatible starting attachment declared by a Workshop vehicle in `[bracket].start`. Built-in equipment, including cargo beds, arrives with its vehicle.
+
+`set_access` targets the pair of model ID and instance name. Its rules take precedence over ownership and model-wide overrides for that vehicle. Use `FOLLOW_OWNERSHIP` to remove the individual rule and restore the usual entry checks. Individual rules expire on site close or load. The calling mod can reapply its active loans after loading a save.
+
+Calls return `PV_PLACED_VEHICLE_OK` on success or one of the negative `PVPlacedVehicleResult` codes in the header. `UNAVAILABLE` allows a retry when the active gameplay session or station is ready. `REFUSED` means the native factory did not deliver the vehicle.

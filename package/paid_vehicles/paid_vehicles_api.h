@@ -72,6 +72,31 @@ typedef struct PVVehicleAccessApi {
 /* Resolve the PVGetVehicleAccessApi export on the loaded Paid Vehicles module. */
 typedef const PVVehicleAccessApi* (*PVGetVehicleAccessApiFn)(uint32_t version);
 
+#define PV_PLACED_VEHICLE_API_V1 1u
+
+enum PVPlacedVehicleResult {
+    PV_PLACED_VEHICLE_OK = 0,
+    PV_PLACED_VEHICLE_UNAVAILABLE = -1,
+    PV_PLACED_VEHICLE_INVALID = -2,
+    PV_PLACED_VEHICLE_MISSING = -3,
+    PV_PLACED_VEHICLE_REFUSED = -4
+};
+
+typedef struct PVPlacedVehicleApi {
+    uint32_t version;
+    uint32_t size;
+    int32_t (*available)(uintptr_t site);
+    /* Check a delivery (spawn = 1) or a named vehicle already on the site (spawn = 0). */
+    int32_t (*validate)(uintptr_t site, const char* model_id, const char* name, int32_t spawn,
+                        float x, float z, float yaw_degrees);
+    /* Main-thread gameplay callbacks only. A matching named vehicle already on site counts as success. */
+    int32_t (*spawn)(uintptr_t site, const char* model_id, const char* name, float x, float z, float yaw_degrees);
+    /* Temporary access for one named vehicle of the specified model. Pass FOLLOW_OWNERSHIP to clear it. */
+    int32_t (*set_access)(uintptr_t site, const char* model_id, const char* name, int32_t rule);
+} PVPlacedVehicleApi;
+
+typedef const PVPlacedVehicleApi* (*PVGetPlacedVehicleApiFn)(uint32_t version);
+
 #ifdef __cplusplus
 }
 #endif
